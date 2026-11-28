@@ -11,6 +11,10 @@ exchange:
   pair_blacklist: []
 
 strategy:
+  preset: "VOLATILITY_BREAKOUT" # VOLATILITY_BREAKOUT | EMA_MACD_TREND | BB_MEAN_REVERSION
+  position_sizing_mode: "FIXED_QUOTE" # FIXED_QUOTE | ATR_RISK_SCALED
+  risk_per_trade_pct: 1.0
+  atr_stop_multiplier: 2.0
   gain_threshold_pct: 2.5
   rolling_window_seconds: 300
   cooldown_seconds: 180

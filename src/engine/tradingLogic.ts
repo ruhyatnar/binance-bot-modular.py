@@ -306,14 +306,40 @@ export function evaluateTrailingStop(params: {
   };
 }
 
+function computeEmaSeries(values: number[], period: number): number[] {
+  if (values.length === 0) return [];
+  const k = 2 / (period + 1);
+  const out: number[] = [values[0]];
+  for (let i = 1; i < values.length; i++) {
+    out.push(values[i] * k + out[i - 1] * (1 - k));
+  }
+  return out;
+}
+
 /**
- * Computes RSI-14, ATR-14, and Bollinger Bands (20, 2) from OHLC candles.
+ * Computes RSI-14, ATR-14, Bollinger Bands (20, 2), EMA-9/21, MACD (12, 26, 9),
+ * ADX-14, and Volume Spike Ratio from OHLCV candles.
  */
 export function computeIndicators(candles: CandlePoint[]): IndicatorSnapshot {
   if (candles.length < 2) {
     const p = candles[0]?.close ?? 0;
-    return { rsi14: 50, atr14: 0, bbUpper: p, bbMiddle: p, bbLower: p };
+    return {
+      rsi14: 50,
+      atr14: 0,
+      bbUpper: p,
+      bbMiddle: p,
+      bbLower: p,
+      ema9: p,
+      ema21: p,
+      macdLine: 0,
+      macdSignal: 0,
+      macdHistogram: 0,
+      adx14: 0,
+      volumeSpikeRatio: 1,
+    };
   }
+
+  const closes = candles.map((c) => c.close);
 
   // RSI-14
   const rsiPeriod = Math.min(14, candles.length - 1);
@@ -328,20 +354,30 @@ export function computeIndicators(candles: CandlePoint[]): IndicatorSnapshot {
   const avgLoss = losses / rsiPeriod;
   const rsi14 = avgLoss === 0 ? (avgGain === 0 ? 50 : 100) : 100 - 100 / (1 + avgGain / avgLoss);
 
-  // ATR-14
+  // ATR-14 & ADX-14 directional movement
   const atrPeriod = Math.min(14, candles.length - 1);
   let trSum = 0;
+  let plusDmSum = 0;
+  let minusDmSum = 0;
   for (let i = candles.length - atrPeriod; i < candles.length; i++) {
     const cur = candles[i];
-    const prevClose = candles[i - 1].close;
+    const prev = candles[i - 1];
     const tr = Math.max(
       cur.high - cur.low,
-      Math.abs(cur.high - prevClose),
-      Math.abs(cur.low - prevClose)
+      Math.abs(cur.high - prev.close),
+      Math.abs(cur.low - prev.close)
     );
     trSum += tr;
+    const upMove = cur.high - prev.high;
+    const downMove = prev.low - cur.low;
+    plusDmSum += upMove > downMove && upMove > 0 ? upMove : 0;
+    minusDmSum += downMove > upMove && downMove > 0 ? downMove : 0;
   }
   const atr14 = trSum / atrPeriod;
+  const plusDi = trSum > 0 ? (plusDmSum / trSum) * 100 : 0;
+  const minusDi = trSum > 0 ? (minusDmSum / trSum) * 100 : 0;
+  const diSum = plusDi + minusDi;
+  const adx14 = diSum > 0 ? (Math.abs(plusDi - minusDi) / diSum) * 100 : 0;
 
   // Bollinger Bands (20, 2)
   const bbWindow = candles.slice(-20);
@@ -350,12 +386,147 @@ export function computeIndicators(candles: CandlePoint[]): IndicatorSnapshot {
     bbWindow.reduce((acc, c) => acc + (c.close - bbMiddle) ** 2, 0) / bbWindow.length;
   const stdDev = Math.sqrt(variance);
 
+  // EMA-9 / EMA-21 & MACD (12, 26, 9)
+  const ema9Series = computeEmaSeries(closes, 9);
+  const ema21Series = computeEmaSeries(closes, 21);
+  const ema12Series = computeEmaSeries(closes, 12);
+  const ema26Series = computeEmaSeries(closes, 26);
+  const macdSeries = ema12Series.map((v, idx) => v - ema26Series[idx]);
+  const macdSignalSeries = computeEmaSeries(macdSeries, 9);
+
+  const lastIdx = closes.length - 1;
+  const ema9 = ema9Series[lastIdx];
+  const ema21 = ema21Series[lastIdx];
+  const macdLine = macdSeries[lastIdx];
+  const macdSignal = macdSignalSeries[lastIdx];
+  const macdHistogram = macdLine - macdSignal;
+
+  // Volume Spike Ratio (latest candle vs trailing 20-candle mean)
+  const volLookback = candles.slice(-21, -1);
+  const avgVol =
+    volLookback.length > 0
+      ? volLookback.reduce((acc, c) => acc + c.volume, 0) / volLookback.length
+      : candles[lastIdx].volume;
+  const volumeSpikeRatio = avgVol > 0 ? candles[lastIdx].volume / avgVol : 1;
+
   return {
     rsi14: Number(rsi14.toFixed(2)),
     atr14: Number(atr14.toFixed(4)),
     bbUpper: Number((bbMiddle + 2 * stdDev).toFixed(4)),
     bbMiddle: Number(bbMiddle.toFixed(4)),
     bbLower: Number((bbMiddle - 2 * stdDev).toFixed(4)),
+    ema9: Number(ema9.toFixed(4)),
+    ema21: Number(ema21.toFixed(4)),
+    macdLine: Number(macdLine.toFixed(4)),
+    macdSignal: Number(macdSignal.toFixed(4)),
+    macdHistogram: Number(macdHistogram.toFixed(4)),
+    adx14: Number(adx14.toFixed(2)),
+    volumeSpikeRatio: Number(volumeSpikeRatio.toFixed(2)),
+  };
+}
+
+export interface StrategySignalEvaluation {
+  triggered: boolean;
+  reason: string;
+}
+
+/**
+ * Evaluates entry signal according to the active StrategyPreset.
+ */
+export function evaluateStrategySignal(params: {
+  preset: BotConfig['strategyPreset'];
+  candles: CandlePoint[];
+  indicators: IndicatorSnapshot;
+  recentGainPct: number;
+  gainThresholdPct: number;
+  maxRsiEntry: number;
+}): StrategySignalEvaluation {
+  const { preset, candles, indicators, recentGainPct, gainThresholdPct, maxRsiEntry } = params;
+  if (candles.length < 5) {
+    return { triggered: false, reason: 'Histori candle belum cukup' };
+  }
+  const latest = candles[candles.length - 1];
+  const prev = candles[candles.length - 2];
+
+  if (preset === 'EMA_MACD_TREND') {
+    const bullishTrend = indicators.ema9 > indicators.ema21;
+    const positiveMacd = indicators.macdHistogram > 0;
+    const trendStrengthOk = indicators.adx14 >= 18;
+    const rsiHealthy = indicators.rsi14 >= 45 && indicators.rsi14 <= maxRsiEntry;
+    const triggered = bullishTrend && positiveMacd && trendStrengthOk && rsiHealthy && latest.close > prev.close;
+    return {
+      triggered,
+      reason: triggered
+        ? `EMA9 (${indicators.ema9}) > EMA21 (${indicators.ema21}), MACD+ (${indicators.macdHistogram}), ADX ${indicators.adx14}`
+        : 'Menunggu konfirmasi tren EMA9/21 + MACD + ADX',
+    };
+  }
+
+  if (preset === 'BB_MEAN_REVERSION') {
+    const bouncedFromLower = prev.low <= indicators.bbLower * 1.002 && latest.close > prev.close;
+    const oversoldRsi = indicators.rsi14 <= 38;
+    const triggered = bouncedFromLower && oversoldRsi;
+    return {
+      triggered,
+      reason: triggered
+        ? `Rebound Bollinger Bawah (${indicators.bbLower}) dengan RSI ${indicators.rsi14}`
+        : 'Menunggu rebound dari Bollinger Band bawah & RSI <= 38',
+    };
+  }
+
+  // Default: VOLATILITY_BREAKOUT
+  const triggered = recentGainPct >= gainThresholdPct && indicators.rsi14 <= maxRsiEntry;
+  return {
+    triggered,
+    reason: triggered
+      ? `Lonjakan volatilitas +${recentGainPct.toFixed(2)}% >= ${gainThresholdPct}% (Vol ${indicators.volumeSpikeRatio.toFixed(1)}x)`
+      : `Momentum ${recentGainPct.toFixed(2)}% < ambang ${gainThresholdPct}%`,
+  };
+}
+
+/**
+ * Computes order allocation in USDT:
+ * - FIXED_QUOTE: returns fixedQuoteUsdt capped to available balance
+ * - ATR_RISK_SCALED: scales position size inversely with ATR-14 stop distance
+ *   so risk per trade stays near (balanceUsdt * riskPerTradePct / 100).
+ */
+export function computeAdaptiveOrderQuote(params: {
+  mode: BotConfig['positionSizingMode'];
+  fixedQuoteUsdt: number;
+  balanceUsdt: number;
+  price: number;
+  atr14: number;
+  riskPerTradePct: number;
+  atrStopMultiplier: number;
+  minQuoteUsdt?: number;
+  maxQuoteUsdt?: number;
+}): { quoteUsdt: number; effectiveStopPct: number; basis: string } {
+  const minQuote = params.minQuoteUsdt ?? 10;
+  const maxAllowed = Math.min(
+    params.maxQuoteUsdt ?? Math.max(params.fixedQuoteUsdt * 3, 500),
+    Math.max(0, params.balanceUsdt * 0.5)
+  );
+
+  if (
+    params.mode !== 'ATR_RISK_SCALED' ||
+    params.price <= 0 ||
+    params.atr14 <= 0 ||
+    params.balanceUsdt <= 0
+  ) {
+    const quote = Number(Math.min(params.fixedQuoteUsdt, params.balanceUsdt).toFixed(2));
+    return { quoteUsdt: quote, effectiveStopPct: 0, basis: 'FIXED_QUOTE' };
+  }
+
+  const stopDist = params.atr14 * Math.max(0.5, params.atrStopMultiplier);
+  const stopFrac = Math.max(0.004, Math.min(0.15, stopDist / params.price));
+  const riskBudget = params.balanceUsdt * (Math.max(0.1, params.riskPerTradePct) / 100);
+  const rawQuote = riskBudget / stopFrac;
+  const clamped = Math.max(minQuote, Math.min(maxAllowed, rawQuote));
+
+  return {
+    quoteUsdt: Number(clamped.toFixed(2)),
+    effectiveStopPct: Number((stopFrac * 100).toFixed(2)),
+    basis: `ATR_RISK_SCALED (${params.riskPerTradePct}% risk / ${(stopFrac * 100).toFixed(2)}% ATR stop)`,
   };
 }
 

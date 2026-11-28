@@ -1,10 +1,11 @@
-import type { CandlePoint, SymbolTicker } from '../types/trading';
+import type { CandlePoint, StrategyPreset, SymbolTicker } from '../types/trading';
 import { buildSparklineGeometry } from '../utils/sparkline';
 
 interface ScreenerTableProps {
   tickers: SymbolTicker[];
   candlesBySymbol: Record<string, CandlePoint[]>;
   selectedSymbol: string;
+  strategyPreset: StrategyPreset;
   gainThresholdPct: number;
   authenticated: boolean;
   onSelectSymbol: (symbol: string) => void;
@@ -82,6 +83,7 @@ export function ScreenerTable({
   tickers,
   candlesBySymbol,
   selectedSymbol,
+  strategyPreset,
   gainThresholdPct,
   authenticated,
   onSelectSymbol,
@@ -95,7 +97,7 @@ export function ScreenerTable({
             Pemindai Volatilitas & Indikator Pair USDT
           </h2>
           <p className="text-xs text-[#8B949E] mt-0.5">
-            Jendela geser 300 detik · Ambang lonjakan +{gainThresholdPct.toFixed(1)}% · Sparkline 24m (emas = volatilitas tinggi)
+            Preset <span className="font-mono-num text-[#CBD5E1]">{strategyPreset}</span> · Ambang +{gainThresholdPct.toFixed(1)}% · Sparkline 24m (emas = volatilitas tinggi)
           </p>
         </div>
       </div>
@@ -185,8 +187,16 @@ export function ScreenerTable({
                           ? 'text-[#4ADE80]'
                           : 'text-[#CBD5E1]'
                     }`}
+                    title={`EMA9 ${t.indicators.ema9} vs EMA21 ${t.indicators.ema21} · MACD ${t.indicators.macdHistogram} · ADX ${t.indicators.adx14}`}
                   >
-                    {t.indicators.rsi14.toFixed(1)}
+                    <span>{t.indicators.rsi14.toFixed(1)}</span>
+                    <span
+                      className={`ml-1 text-[10px] ${
+                        t.indicators.ema9 >= t.indicators.ema21 ? 'text-[#4ADE80]' : 'text-[#F87171]'
+                      }`}
+                    >
+                      {t.indicators.ema9 >= t.indicators.ema21 ? '▲' : '▼'}
+                    </span>
                   </td>
                   <td className="py-2.5 px-2.5 text-right font-mono-num text-[#94A3B8] whitespace-nowrap">
                     {t.spreadBps.toFixed(1)} bps

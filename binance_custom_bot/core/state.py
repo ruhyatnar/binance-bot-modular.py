@@ -8,6 +8,10 @@ from typing import Any, Dict, List
 class SharedSystemState:
     is_running: bool = True
     circuit_breaker_tripped: bool = False
+    user_data_stream_connected: bool = False
+    strategy_preset: str = "VOLATILITY_BREAKOUT"
+    position_sizing_mode: str = "FIXED_QUOTE"
+    started_at: float = field(default_factory=time.time)
     balance_usdt: float = 0.0
     daily_pnl: float = 0.0
     daily_drawdown_pct: float = 0.0
@@ -19,6 +23,8 @@ class SharedSystemState:
     protections: Dict[str, Any] = field(
         default_factory=lambda: {"global_locked": False, "active_locks": [], "guards": []}
     )
+    analytics: Dict[str, Any] = field(default_factory=dict)
+    last_reconciliation: Any = None
     recent_logs: List[str] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -42,6 +48,10 @@ class SharedSystemState:
             return {
                 "is_running": self.is_running,
                 "circuit_breaker_tripped": self.circuit_breaker_tripped,
+                "user_data_stream_connected": self.user_data_stream_connected,
+                "strategy_preset": self.strategy_preset,
+                "position_sizing_mode": self.position_sizing_mode,
+                "uptime_sec": max(0, int(time.time() - self.started_at)),
                 "balance_usdt": round(self.balance_usdt, 2),
                 "daily_pnl": round(self.daily_pnl, 2),
                 "daily_drawdown_pct": round(self.daily_drawdown_pct, 2),
@@ -64,6 +74,8 @@ class SharedSystemState:
                 "active_depth": self.active_depth,
                 "sparklines": {k: list(v) for k, v in self.sparklines.items()},
                 "protections": dict(self.protections),
+                "analytics": dict(self.analytics),
+                "last_reconciliation": self.last_reconciliation,
                 "logs": list(self.recent_logs),
             }
 

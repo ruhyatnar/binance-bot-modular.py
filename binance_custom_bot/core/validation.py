@@ -56,6 +56,31 @@ def validate_config(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
     gain = float(strat.get("gain_threshold_pct", 0))
     orphan = float(strat.get("orphan_timeout_seconds", 0))
 
+    preset = str(strat.get("preset", "VOLATILITY_BREAKOUT")).upper()
+    if preset not in ("VOLATILITY_BREAKOUT", "EMA_MACD_TREND", "BB_MEAN_REVERSION"):
+        issues.append(
+            {
+                "field": "strategy.preset",
+                "message": "Preset strategi harus VOLATILITY_BREAKOUT, EMA_MACD_TREND, atau BB_MEAN_REVERSION.",
+            }
+        )
+
+    sizing_mode = str(strat.get("position_sizing_mode", "FIXED_QUOTE")).upper()
+    if sizing_mode not in ("FIXED_QUOTE", "ATR_RISK_SCALED"):
+        issues.append(
+            {
+                "field": "strategy.position_sizing_mode",
+                "message": "Mode sizing posisi harus FIXED_QUOTE atau ATR_RISK_SCALED.",
+            }
+        )
+
+    risk_pct = float(strat.get("risk_per_trade_pct", 1.0))
+    atr_mult = float(strat.get("atr_stop_multiplier", 2.0))
+    if risk_pct < 0.1 or risk_pct > 10.0:
+        issues.append({"field": "strategy.risk_per_trade_pct", "message": "Risiko per trade harus antara 0.1% - 10%."})
+    if atr_mult < 0.5 or atr_mult > 6.0:
+        issues.append({"field": "strategy.atr_stop_multiplier", "message": "Pengali ATR stop harus antara 0.5x - 6.0x."})
+
     if quote_order < 10.0:
         issues.append({"field": "strategy.quote_order_usdt", "message": "Alokasi per order minimal 10 USDT."})
     if gain <= 0 or gain > 50:

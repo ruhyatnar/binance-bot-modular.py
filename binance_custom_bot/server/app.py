@@ -1,7 +1,7 @@
 import asyncio
 from typing import Any, Awaitable, Callable, Dict, Optional
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from core.state import system_state
@@ -12,13 +12,22 @@ from server.auth import (
     require_operator,
 )
 
-app = FastAPI(title="Binance Modular Bot Gateway (Bare-Metal v3)", version="3.1.0")
+app = FastAPI(title="Binance Modular Bot Gateway (Bare-Metal v3)", version="3.3.0")
 app.mount("/ui", StaticFiles(directory="webui", html=True), name="webui")
 
 panic_exit_callback: Optional[Callable[[], Awaitable[str]]] = None
 lock_pair_callback: Optional[Callable[[str, float, str], Dict[str, Any]]] = None
 unlock_pair_callback: Optional[Callable[[str], bool]] = None
 get_protections_callback: Optional[Callable[[], Dict[str, Any]]] = None
+get_analytics_callback: Optional[Callable[[], Dict[str, Any]]] = None
+export_csv_callback: Optional[Callable[[], str]] = None
+backtest_callback: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None
+backtest_compare_callback: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None
+reconcile_callback: Optional[Callable[[str], Dict[str, Any]]] = None
+set_preset_callback: Optional[Callable[[str, Optional[str]], Dict[str, Any]]] = None
+metrics_callback: Optional[Callable[[int], str]] = None
+health_callback: Optional[Callable[[int], Dict[str, Any]]] = None
+_connected_ws_clients: int = 0
 
 
 def api_error_response(
@@ -48,6 +57,47 @@ class PairLockPayload(BaseModel):
     reason: str = "Kunci manual oleh operator"
 
 
+class BacktestPayload(BaseModel):
+    symbol: str = "BTCUSDT"
+    interval: str = "5m"
+    limit: int = 240
+    preset: str = "VOLATILITY_BREAKOUT"
+    initialCapitalUsdt: float = 10000.0
+    quoteOrderUsdt: float = 150.0
+    takeProfitPct: float = 4.5
+    trailingStopPct: float = 1.5
+    gainThresholdPct: float = 2.5
+    maxRsiEntry: float = 78.0
+    feeRatePct: float = 0.1
+    slippageBps: float = 5.0
+    enableProtections: bool = True
+
+
+class StrategyModePayload(BaseModel):
+    preset: str
+    positionSizingMode: Optional[str] = None
+
+
+@app.get("/api/v1/health")
+async def api_health():
+    if health_callback is not None:
+        return health_callback(_connected_ws_clients)
+    snap = system_state.get_snapshot()
+    return {
+        "status": "degraded" if snap.get("circuit_breaker_tripped") else "ok",
+        "uptimeSec": snap.get("uptime_sec", 0),
+        "isRunning": snap.get("is_running", False),
+        "userDataStreamConnected": snap.get("user_data_stream_connected", False),
+        "wsClients": _connected_ws_clients,
+    }
+
+
+@app.get("/metrics")
+async def api_metrics():
+    body = metrics_callback(_connected_ws_clients) if metrics_callback is not None else "binance_bot_up 1\n"
+    return PlainTextResponse(content=body, media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
 @app.post("/api/v1/auth/login")
 async def api_login(payload: LoginPayload):
     if auth_manager is None or not auth_manager.verify_passcode(payload.passcode):
@@ -60,6 +110,82 @@ async def api_login(payload: LoginPayload):
 @app.get("/api/v1/status")
 async def api_get_status(_: None = Depends(require_operator)):
     return system_state.get_snapshot()
+
+
+@app.get("/api/v1/analytics")
+async def api_get_analytics(_: None = Depends(require_operator)):
+    if get_analytics_callback is not None:
+        return get_analytics_callback()
+    return system_state.analytics
+
+
+@app.get("/api/v1/trades/export.csv")
+async def api_export_trades_csv(_: None = Depends(require_operator)):
+    csv_text = export_csv_callback() if export_csv_callback is not None else ""
+    return PlainTextResponse(
+        content=csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="binance_bot_audit_trades.csv"'},
+    )
+
+
+@app.post("/api/v1/backtest")
+async def api_run_backtest(payload: BacktestPayload, _: None = Depends(require_operator)):
+    if payload.trailingStopPct <= 0 or payload.trailingStopPct >= payload.takeProfitPct:
+        return api_error_response(
+            status.HTTP_400_BAD_REQUEST,
+            "VALIDATION_ERROR",
+            "Trailing Stop-Loss (%) harus lebih kecil dari Take-Profit (%).",
+        )
+    if backtest_callback is None:
+        return api_error_response(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "ENGINE_NOT_READY", "Backtester belum siap."
+        )
+    return backtest_callback(payload.model_dump())
+
+
+@app.post("/api/v1/backtest/compare")
+async def api_compare_backtest(payload: BacktestPayload, _: None = Depends(require_operator)):
+    if payload.trailingStopPct <= 0 or payload.trailingStopPct >= payload.takeProfitPct:
+        return api_error_response(
+            status.HTTP_400_BAD_REQUEST,
+            "VALIDATION_ERROR",
+            "Trailing Stop-Loss (%) harus lebih kecil dari Take-Profit (%).",
+        )
+    if backtest_compare_callback is None:
+        return api_error_response(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "ENGINE_NOT_READY", "Backtester belum siap."
+        )
+    return backtest_compare_callback(payload.model_dump())
+
+
+@app.post("/api/v1/strategy/preset")
+async def api_set_strategy_preset(payload: StrategyModePayload, _: None = Depends(require_operator)):
+    preset = payload.preset.strip().upper()
+    if preset not in ("VOLATILITY_BREAKOUT", "EMA_MACD_TREND", "BB_MEAN_REVERSION"):
+        return api_error_response(
+            status.HTTP_400_BAD_REQUEST, "VALIDATION_ERROR", "Preset strategi tidak valid."
+        )
+    sizing = payload.positionSizingMode.strip().upper() if payload.positionSizingMode else None
+    if sizing and sizing not in ("FIXED_QUOTE", "ATR_RISK_SCALED"):
+        return api_error_response(
+            status.HTTP_400_BAD_REQUEST, "VALIDATION_ERROR", "Mode position sizing tidak valid."
+        )
+    if set_preset_callback is not None:
+        return set_preset_callback(preset, sizing)
+    system_state.strategy_preset = preset
+    if sizing:
+        system_state.position_sizing_mode = sizing
+    return {"preset": system_state.strategy_preset, "positionSizingMode": system_state.position_sizing_mode}
+
+
+@app.post("/api/v1/reconcile")
+async def api_reconcile(_: None = Depends(require_operator)):
+    if reconcile_callback is None:
+        return api_error_response(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "ENGINE_NOT_READY", "Reconciler belum siap."
+        )
+    return {"report": reconcile_callback("Operator")}
 
 
 @app.get("/api/v1/protections")
@@ -141,6 +267,8 @@ async def websocket_stream_endpoint(websocket: WebSocket):
 
     chosen = WS_CONSOLE_SUBPROTOCOL if WS_CONSOLE_SUBPROTOCOL in subprotocols else None
     await websocket.accept(subprotocol=chosen)
+    global _connected_ws_clients
+    _connected_ws_clients += 1
     try:
         while True:
             try:
@@ -154,3 +282,5 @@ async def websocket_stream_endpoint(websocket: WebSocket):
             await asyncio.sleep(0.3)
     except WebSocketDisconnect:
         pass
+    finally:
+        _connected_ws_clients = max(0, _connected_ws_clients - 1)

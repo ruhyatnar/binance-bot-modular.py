@@ -164,6 +164,32 @@ export function validateBotConfig(cfg: Partial<BotConfig>): ValidationIssue[] {
     }
   }
 
+  if (cfg.strategyPreset !== undefined) {
+    if (!['VOLATILITY_BREAKOUT', 'EMA_MACD_TREND', 'BB_MEAN_REVERSION'].includes(cfg.strategyPreset)) {
+      issues.push({
+        field: 'strategyPreset',
+        message: 'Preset strategi harus VOLATILITY_BREAKOUT, EMA_MACD_TREND, atau BB_MEAN_REVERSION.',
+      });
+    }
+  }
+
+  if (cfg.positionSizingMode !== undefined) {
+    if (!['FIXED_QUOTE', 'ATR_RISK_SCALED'].includes(cfg.positionSizingMode)) {
+      issues.push({
+        field: 'positionSizingMode',
+        message: 'Mode sizing posisi harus FIXED_QUOTE atau ATR_RISK_SCALED.',
+      });
+    }
+  }
+
+  if (cfg.riskPerTradePct !== undefined) {
+    checkRange(issues, 'riskPerTradePct', cfg.riskPerTradePct, 0.1, 10, 'Risiko per trade (%)');
+  }
+
+  if (cfg.atrStopMultiplier !== undefined) {
+    checkRange(issues, 'atrStopMultiplier', cfg.atrStopMultiplier, 0.5, 6, 'Pengali ATR Stop');
+  }
+
   if (cfg.protections !== undefined) {
     const p = cfg.protections;
     checkRange(

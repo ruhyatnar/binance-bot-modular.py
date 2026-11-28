@@ -3,46 +3,193 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Binance Modular Algorithmic Console (Bare-Metal)</title>
-  <script src="https://unpkg.com/lightweight-charts/dist/lightweight-charts.standalone.production.js"></script>
+  <title>Binance Modular Algorithmic Console (Bare-Metal v3)</title>
   <style>
-    body { margin: 0; font-family: system-ui, sans-serif; background: #0b0e14; color: #e6edf3; }
-    header { display: flex; justify-content: space-between; align-items: center; padding: 14px 24px; border-bottom: 1px solid #1e2634; background: #131822; }
-    main { max-width: 1200px; margin: 24px auto; padding: 0 20px; display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
-    .panel { background: #131822; border: 1px solid #1e2634; border-radius: 8px; padding: 18px; }
-    button { padding: 8px 14px; border-radius: 6px; border: 1px solid #2a3446; cursor: pointer; font-weight: 600; }
-    .btn-primary { background: #f0b90b; color: #0b0e14; border-color: #f0b90b; }
-    .btn-danger { background: #dc2626; color: #fff; border-color: #dc2626; }
-    .mono { font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums; }
-    .logs { height: 220px; overflow-y: auto; font-size: 12px; background: #0b0e14; padding: 10px; border-radius: 6px; }
+    :root {
+      --bg: #0b0e14;
+      --surface: #131822;
+      --surface-alt: #0e131c;
+      --border: #1e2634;
+      --border-soft: #232c3b;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --gold: #f0b90b;
+      --green: #4ade80;
+      --red: #f87171;
+      --danger: #dc2626;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); font-size: 13px; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--surface); }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+    .meta { font-size: 12px; color: var(--muted); }
+    main { max-width: 1320px; margin: 18px auto; padding: 0 18px 28px; display: grid; gap: 16px; grid-template-columns: repeat(12, 1fr); }
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+    .col-12 { grid-column: span 12; }
+    .col-7 { grid-column: span 7; }
+    .col-6 { grid-column: span 6; }
+    .col-5 { grid-column: span 5; }
+    @media (max-width: 960px) { .col-7, .col-6, .col-5 { grid-column: span 12; } }
+    h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+    .kpi { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px; }
+    .kpi-label { font-size: 11px; color: var(--muted); }
+    .kpi-val { font-size: 16px; font-weight: 700; margin-top: 4px; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    input, select { padding: 7px 10px; background: var(--bg); color: var(--text); border: 1px solid var(--border-soft); border-radius: 6px; font-size: 12px; }
+    button, a.btn-link { padding: 7px 12px; border-radius: 6px; border: 1px solid var(--border-soft); background: var(--surface-alt); color: var(--text); cursor: pointer; font-weight: 600; font-size: 12px; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
+    button:hover, a.btn-link:hover { border-color: var(--gold); color: var(--gold); }
+    .btn-primary { background: var(--gold); color: var(--bg); border-color: var(--gold); }
+    .btn-primary:hover { background: #f7c938; color: var(--bg); }
+    .btn-danger { background: var(--danger); color: #fff; border-color: var(--danger); }
+    .btn-danger:hover { opacity: 0.9; color: #fff; border-color: var(--danger); }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 500; background: var(--bg); }
+    .num { text-align: right; }
+    .pos { color: var(--green); }
+    .neg { color: var(--red); }
+    .warn { color: var(--gold); }
+    .logs { height: 220px; overflow-y: auto; font-size: 11px; background: var(--bg); padding: 10px; border-radius: 6px; border: 1px solid var(--border); white-space: pre-wrap; }
+    .banner { padding: 8px 12px; border-radius: 6px; font-size: 12px; margin-bottom: 10px; background: var(--bg); border: 1px solid var(--border); color: var(--muted); }
+    .svg-box { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px; margin-top: 10px; }
   </style>
 </head>
 <body>
   <header>
-    <strong>Binance Modular Console</strong>
-    <div id="auth-bar">
-      <input id="passcode-input" type="password" placeholder="Operator Passcode" style="padding:6px 10px;background:#0b0e14;color:#e6edf3;border:1px solid #2a3446;border-radius:6px;" />
+    <div class="brand">
+      <span>Binance Modular Console (Bare-Metal v3)</span>
+      <span id="status-line" class="meta mono">Belum terhubung · Masuk dengan passcode operator</span>
+    </div>
+    <div id="auth-bar" class="row">
+      <a class="btn-link mono" href="/metrics" target="_blank" rel="noreferrer">/metrics</a>
+      <input id="passcode-input" type="password" placeholder="Operator Passcode" />
       <button class="btn-primary" onclick="loginOperator()">Masuk</button>
     </div>
   </header>
+
   <main>
-    <section class="panel">
-      <h3>Kontrol & Saldo</h3>
-      <p class="mono">Saldo: <span id="val-balance">0.00 USDT</span> · Daily PnL: <span id="val-pnl">+0.00 USDT</span></p>
-      <div style="display:flex;gap:8px;margin-top:12px;">
-        <button id="btn-toggle" class="btn-primary" onclick="toggleEngine()">Jeda Trading</button>
-        <button class="btn-danger" onclick="triggerPanicExit()">Emergency Panic Exit</button>
+    <!-- KPI & Controls -->
+    <section class="panel col-12">
+      <h3>
+        <span>Ringkasan Eksekusi & Kontrol Operator</span>
+        <span id="stream-badge" class="meta mono">User Stream: OFF</span>
+      </h3>
+      <div id="notice-bar" class="banner" style="display:none;"></div>
+      <div class="kpi-grid mono" style="margin-bottom: 12px;">
+        <div class="kpi">
+          <div class="kpi-label">Saldo Tersedia</div>
+          <div id="val-balance" class="kpi-val">0.00 USDT</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Daily PnL / Drawdown</div>
+          <div id="val-pnl" class="kpi-val">+0.00 USDT</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Posisi / Order / Locks</div>
+          <div id="val-counts" class="kpi-val">0 / 0 / 0</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Strategi & Sizing</div>
+          <div id="val-strategy" class="kpi-val" style="font-size:13px;">VOLATILITY_BREAKOUT</div>
+        </div>
+      </div>
+
+      <div class="row" style="justify-content: space-between;">
+        <div class="row">
+          <button id="btn-toggle" class="btn-primary" onclick="toggleEngine()">Jeda Trading</button>
+          <button onclick="runReconcile()">Rekonsiliasi Exchange</button>
+          <button class="btn-danger" onclick="triggerPanicExit()">Emergency Panic Exit</button>
+        </div>
+        <div class="row">
+          <select id="preset-select" aria-label="Preset Strategi">
+            <option value="VOLATILITY_BREAKOUT">VOLATILITY_BREAKOUT</option>
+            <option value="EMA_MACD_TREND">EMA_MACD_TREND</option>
+            <option value="BB_MEAN_REVERSION">BB_MEAN_REVERSION</option>
+          </select>
+          <select id="sizing-select" aria-label="Mode Position Sizing">
+            <option value="FIXED_QUOTE">FIXED_QUOTE</option>
+            <option value="ATR_RISK_SCALED">ATR_RISK_SCALED</option>
+          </select>
+          <button onclick="applyStrategyMode()">Terapkan Strategi</button>
+        </div>
       </div>
     </section>
-    <section class="panel">
+
+    <!-- Volatility Screener & Sparklines -->
+    <section class="panel col-6">
       <h3>Pemindai Volatilitas & Sparkline</h3>
       <div id="screener-sparklines" class="mono" style="display:grid;gap:8px;font-size:12px;"></div>
     </section>
-    <section class="panel">
+
+    <!-- Protection Guards & Pair Locks -->
+    <section class="panel col-6">
+      <h3>
+        <span>Protection Guards & Pair Locks</span>
+        <span id="guards-summary" class="meta mono">0 kunci</span>
+      </h3>
+      <div id="guards-list" class="mono" style="display:grid;gap:6px;margin-bottom:10px;font-size:12px;"></div>
+      <div class="row" style="margin-bottom:8px;">
+        <input id="lock-symbol" type="text" value="BTCUSDT" placeholder="Pair / *" style="width:110px;" />
+        <input id="lock-mins" type="number" value="30" min="1" max="1440" style="width:76px;" />
+        <input id="lock-reason" type="text" placeholder="Alasan kunci..." style="flex:1;min-width:120px;" />
+        <button onclick="createPairLock()">Kunci Pair</button>
+      </div>
+      <div id="locks-list" class="mono" style="display:grid;gap:6px;font-size:12px;"></div>
+    </section>
+
+    <!-- Backtest & 3-Preset Comparison -->
+    <section class="panel col-12">
+      <h3>
+        <span>Backtest & Replay Engine (Perbandingan 3 Preset)</span>
+        <span id="bt-meta" class="meta mono">Data Historis Binance</span>
+      </h3>
+      <div class="row" style="margin-bottom:10px;">
+        <input id="bt-symbol" type="text" value="BTCUSDT" style="width:105px;" />
+        <select id="bt-preset">
+          <option value="VOLATILITY_BREAKOUT">VOLATILITY_BREAKOUT</option>
+          <option value="EMA_MACD_TREND">EMA_MACD_TREND</option>
+          <option value="BB_MEAN_REVERSION">BB_MEAN_REVERSION</option>
+        </select>
+        <select id="bt-interval">
+          <option value="1m">1m</option>
+          <option value="5m" selected>5m</option>
+          <option value="15m">15m</option>
+          <option value="1h">1h</option>
+        </select>
+        <select id="bt-limit">
+          <option value="120">120 bar</option>
+          <option value="240" selected>240 bar</option>
+          <option value="500">500 bar</option>
+        </select>
+        <button class="btn-primary" onclick="runBacktest()">Jalankan Backtest</button>
+        <button onclick="comparePresets()">Bandingkan 3 Preset</button>
+      </div>
+      <div id="bt-result" class="mono" style="font-size:12px;color:var(--muted);">
+        Masuk sebagai operator lalu jalankan backtest atau perbandingan 3 preset.
+      </div>
+      <div id="bt-curve-box" class="svg-box" style="display:none;"></div>
+      <div id="bt-compare-box" style="display:none;overflow-x:auto;"></div>
+    </section>
+
+    <!-- Live Analytics & Reconciliation -->
+    <section class="panel col-7">
+      <h3>
+        <span>Analitik Performa Live (SQLite)</span>
+        <button onclick="downloadAuditCsv()">Unduh Audit CSV</button>
+      </h3>
+      <div id="analytics-grid" class="kpi-grid mono"></div>
+      <div id="reconcile-summary" class="meta mono" style="margin-top:10px;"></div>
+    </section>
+
+    <!-- Real-Time Audit Logs -->
+    <section class="panel col-5">
       <h3>Audit Log Real-Time</h3>
       <div id="console-logs" class="logs mono"></div>
     </section>
   </main>
+
   <script src="js/app.js"></script>
 </body>
 </html>

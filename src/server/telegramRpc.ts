@@ -7,6 +7,10 @@ export interface TelegramRpcHandlers {
   getProfitSummary: () => string;
   getPairsSummary: () => string;
   getLocksSummary: () => string;
+  getPerformanceSummary: () => string;
+  getStrategySummary: () => string;
+  getHealthSummary: () => string;
+  runReconciliation: () => Promise<string>;
   lockPairCommand: (symbol: string, minutes: number, reason: string) => string;
   unlockPairCommand: (idOrSymbol: string) => string;
   pauseEngine: () => string;
@@ -190,6 +194,18 @@ export class TelegramRpcService {
         }
         break;
       }
+      case '/performance':
+        reply = this.handlers.getPerformanceSummary();
+        break;
+      case '/strategy':
+        reply = this.handlers.getStrategySummary();
+        break;
+      case '/reconcile':
+        reply = await this.handlers.runReconciliation();
+        break;
+      case '/health':
+        reply = this.handlers.getHealthSummary();
+        break;
       case '/panic':
         reply = await this.handlers.panicExitAll();
         break;
@@ -198,8 +214,12 @@ export class TelegramRpcService {
         reply = [
           'Daftar Perintah Telegram RPC:',
           '/status — Status engine, mode eksekusi & posisi aktif',
+          '/health — Kesiapan sistem, User Data Stream, sizing & uptime',
           '/balance — Saldo USDT & nilai posisi berjalan',
           '/profit — Realized Daily PnL & total fee transaksi',
+          '/performance — Ringkasan Win Rate, Profit Factor & PnL per pair',
+          '/strategy — Preset strategi aktif & indikator teknikal (EMA/MACD/ADX)',
+          '/reconcile — Sinkronisasi & rekonsiliasi order terhadap exchange',
           '/pairs — Daftar pair USDT aktif & momentum 5 menit',
           '/locks — Status Protection Guards & Pair Locks aktif',
           '/lock <PAIR|*> [menit] [alasan] — Kunci entry pair/global',

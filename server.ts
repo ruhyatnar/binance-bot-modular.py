@@ -62,7 +62,18 @@ async function bootstrap() {
     res.json({ token: result.token });
   });
 
-  // --- Read-Only Telemetry & Protections Endpoints ---
+  let getWsClientCount = () => 0;
+
+  // --- Read-Only Telemetry, Health & Observability Endpoints ---
+  app.get('/api/v1/health', (_req, res) => {
+    res.json(engine.getHealthReadiness(getWsClientCount()));
+  });
+
+  app.get('/metrics', (_req, res) => {
+    res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.send(engine.getPrometheusMetrics(getWsClientCount()));
+  });
+
   app.get('/api/v1/status', (_req, res) => {
     res.json(engine.getSnapshot());
   });
@@ -182,6 +193,137 @@ async function bootstrap() {
     res.json({ removed: true, lock: result.lock, protections: engine.getProtections() });
   });
 
+  // --- Phase 2: Analytics, CSV Export, Backtest & Reconciliation Endpoints ---
+  app.get('/api/v1/analytics', (_req, res) => {
+    res.json(engine.getAnalytics());
+  });
+
+  app.get('/api/v1/trades/export.csv', (_req, res) => {
+    const csv = engine.exportTradesCsv();
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="binance_bot_audit_trades.csv"');
+    res.send(csv);
+  });
+
+  app.post('/api/v1/backtest', async (req, res) => {
+    const snap = engine.getSnapshot();
+    const b = req.body && typeof req.body === 'object' ? req.body : {};
+    const symbol = typeof b.symbol === 'string' ? b.symbol.trim().toUpperCase() : snap.selectedSymbol;
+    const interval = ['1m', '5m', '15m', '1h'].includes(b.interval) ? b.interval : '5m';
+    const preset = ['VOLATILITY_BREAKOUT', 'EMA_MACD_TREND', 'BB_MEAN_REVERSION'].includes(b.preset)
+      ? b.preset
+      : snap.config.strategyPreset;
+    const limit = Number(b.limit ?? 240);
+    const initialCapitalUsdt = Number(b.initialCapitalUsdt ?? 10000);
+    const quoteOrderUsdt = Number(b.quoteOrderUsdt ?? snap.config.quoteOrderUsdt);
+    const takeProfitPct = Number(b.takeProfitPct ?? snap.config.takeProfitPct);
+    const trailingStopPct = Number(b.trailingStopPct ?? snap.config.trailingStopPct);
+    const gainThresholdPct = Number(b.gainThresholdPct ?? snap.config.gainThresholdPct);
+    const maxRsiEntry = Number(b.maxRsiEntry ?? snap.config.maxRsiEntry);
+    const feeRatePct = Number(b.feeRatePct ?? snap.config.feeRatePct);
+    const slippageBps = Number(b.slippageBps ?? 5);
+    const enableProtections = Boolean(b.enableProtections ?? true);
+
+    const issues: Array<{ field: string; message: string }> = [];
+    if (!/^[A-Z0-9]{2,12}USDT$/.test(symbol)) {
+      issues.push({ field: 'symbol', message: 'Simbol pair USDT tidak valid.' });
+    }
+    if (!Number.isFinite(limit) || limit < 40 || limit > 500) {
+      issues.push({ field: 'limit', message: 'Jumlah candle harus antara 40 hingga 500.' });
+    }
+    if (!Number.isFinite(initialCapitalUsdt) || initialCapitalUsdt < 50) {
+      issues.push({ field: 'initialCapitalUsdt', message: 'Modal awal minimal 50 USDT.' });
+    }
+    if (!Number.isFinite(trailingStopPct) || !Number.isFinite(takeProfitPct) || trailingStopPct <= 0 || trailingStopPct >= takeProfitPct) {
+      issues.push({ field: 'trailingStopPct', message: 'Trailing Stop-Loss (%) harus lebih kecil dari Take-Profit (%).' });
+    }
+    if (!Number.isFinite(slippageBps) || slippageBps < 0 || slippageBps > 200) {
+      issues.push({ field: 'slippageBps', message: 'Slippage harus antara 0 hingga 200 bps.' });
+    }
+    if (issues.length > 0) {
+      sendApiError(res, 400, 'VALIDATION_ERROR', issues[0].message, { issues });
+      return;
+    }
+
+    try {
+      const result = await engine.runHistoricalBacktest({
+        symbol,
+        interval,
+        limit,
+        preset,
+        initialCapitalUsdt,
+        quoteOrderUsdt,
+        takeProfitPct,
+        trailingStopPct,
+        gainThresholdPct,
+        maxRsiEntry,
+        feeRatePct,
+        slippageBps,
+        enableProtections,
+      });
+      res.json(result);
+    } catch (err) {
+      sendApiError(res, 500, 'BACKTEST_FAILED', (err as Error).message || 'Gagal menjalankan backtest.');
+    }
+  });
+
+  app.post('/api/v1/backtest/compare', async (req, res) => {
+    const snap = engine.getSnapshot();
+    const b = req.body && typeof req.body === 'object' ? req.body : {};
+    const symbol = typeof b.symbol === 'string' ? b.symbol.trim().toUpperCase() : snap.selectedSymbol;
+    const interval = ['1m', '5m', '15m', '1h'].includes(b.interval) ? b.interval : '5m';
+    const limit = Number(b.limit ?? 240);
+    const initialCapitalUsdt = Number(b.initialCapitalUsdt ?? 10000);
+    const quoteOrderUsdt = Number(b.quoteOrderUsdt ?? snap.config.quoteOrderUsdt);
+    const takeProfitPct = Number(b.takeProfitPct ?? snap.config.takeProfitPct);
+    const trailingStopPct = Number(b.trailingStopPct ?? snap.config.trailingStopPct);
+    const gainThresholdPct = Number(b.gainThresholdPct ?? snap.config.gainThresholdPct);
+    const maxRsiEntry = Number(b.maxRsiEntry ?? snap.config.maxRsiEntry);
+    const feeRatePct = Number(b.feeRatePct ?? snap.config.feeRatePct);
+    const slippageBps = Number(b.slippageBps ?? 5);
+    const enableProtections = Boolean(b.enableProtections ?? true);
+
+    const issues: Array<{ field: string; message: string }> = [];
+    if (!/^[A-Z0-9]{2,12}USDT$/.test(symbol)) {
+      issues.push({ field: 'symbol', message: 'Simbol pair USDT tidak valid.' });
+    }
+    if (!Number.isFinite(limit) || limit < 40 || limit > 500) {
+      issues.push({ field: 'limit', message: 'Jumlah candle harus antara 40 hingga 500.' });
+    }
+    if (!Number.isFinite(trailingStopPct) || !Number.isFinite(takeProfitPct) || trailingStopPct <= 0 || trailingStopPct >= takeProfitPct) {
+      issues.push({ field: 'trailingStopPct', message: 'Trailing Stop-Loss (%) harus lebih kecil dari Take-Profit (%).' });
+    }
+    if (issues.length > 0) {
+      sendApiError(res, 400, 'VALIDATION_ERROR', issues[0].message, { issues });
+      return;
+    }
+
+    try {
+      const comparison = await engine.runHistoricalBacktestComparison({
+        symbol,
+        interval,
+        limit,
+        initialCapitalUsdt,
+        quoteOrderUsdt,
+        takeProfitPct,
+        trailingStopPct,
+        gainThresholdPct,
+        maxRsiEntry,
+        feeRatePct,
+        slippageBps,
+        enableProtections,
+      });
+      res.json(comparison);
+    } catch (err) {
+      sendApiError(res, 500, 'BACKTEST_COMPARE_FAILED', (err as Error).message || 'Gagal membandingkan preset.');
+    }
+  });
+
+  app.post('/api/v1/reconcile', auth.requireOperator, async (_req, res) => {
+    const report = await engine.reconcileExchangeState('Operator');
+    res.json({ report });
+  });
+
   // --- Protected Telegram RPC Console Endpoint ---
   app.post('/api/v1/telegram/command', auth.requireOperator, async (req, res) => {
     const command = typeof req.body?.command === 'string' ? req.body.command.trim() : '';
@@ -254,6 +396,7 @@ async function bootstrap() {
       return false;
     },
   });
+  getWsClientCount = () => wss.clients.size;
 
   server.on('upgrade', (request, socket, head) => {
     const urlPath = (request.url ?? '').split('?')[0];

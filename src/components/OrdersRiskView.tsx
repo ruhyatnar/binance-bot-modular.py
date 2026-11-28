@@ -468,6 +468,27 @@ export function OrdersRiskView({
 
         <form onSubmit={handleSubmit} noValidate className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <label className="block">
+            <span className="text-xs text-[#94A3B8]">Preset Strategi</span>
+            <select
+              value={form.strategyPreset}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  strategyPreset: e.target.value as BotConfig['strategyPreset'],
+                })
+              }
+              className="mt-1 w-full px-3 py-2 text-sm bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+            >
+              <option value="VOLATILITY_BREAKOUT">Volatility Breakout</option>
+              <option value="EMA_MACD_TREND">EMA 9/21 + MACD + ADX</option>
+              <option value="BB_MEAN_REVERSION">Bollinger Mean Reversion</option>
+            </select>
+            {issueFor('strategyPreset') && (
+              <span className="block text-[11px] text-[#FCA5A5] mt-1">{issueFor('strategyPreset')}</span>
+            )}
+          </label>
+
+          <label className="block">
             <span className="text-xs text-[#94A3B8]">Ambang Lonjakan 5m (%)</span>
             <input
               type="number"
@@ -581,6 +602,65 @@ export function OrdersRiskView({
                 MAINNET {binanceCredentialsConfigured ? '(Siap)' : '(Butuh Env Key)'}
               </option>
             </select>
+          </label>
+
+          {/* Adaptive ATR Position Sizing Controls */}
+          <label className="block">
+            <span className="text-xs text-[#94A3B8]">Mode Sizing Posisi</span>
+            <select
+              value={form.positionSizingMode}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  positionSizingMode: e.target.value as BotConfig['positionSizingMode'],
+                })
+              }
+              className="mt-1 w-full px-3 py-2 text-sm bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+            >
+              <option value="FIXED_QUOTE">FIXED_QUOTE (Tetap)</option>
+              <option value="ATR_RISK_SCALED">ATR_RISK_SCALED (Adaptif ATR)</option>
+            </select>
+            {issueFor('positionSizingMode') && (
+              <span className="block text-[11px] text-[#FCA5A5] mt-1">
+                {issueFor('positionSizingMode')}
+              </span>
+            )}
+          </label>
+
+          <label className="block">
+            <span className="text-xs text-[#94A3B8]">Risiko / Trade ATR (%)</span>
+            <input
+              type="number"
+              step="0.1"
+              min="0.1"
+              max="10"
+              value={form.riskPerTradePct}
+              onChange={(e) => setForm({ ...form, riskPerTradePct: Number(e.target.value) })}
+              className="mt-1 w-full px-3 py-2 text-sm font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+            />
+            {issueFor('riskPerTradePct') && (
+              <span className="block text-[11px] text-[#FCA5A5] mt-1">
+                {issueFor('riskPerTradePct')}
+              </span>
+            )}
+          </label>
+
+          <label className="block">
+            <span className="text-xs text-[#94A3B8]">Pengali ATR Stop (x)</span>
+            <input
+              type="number"
+              step="0.2"
+              min="0.5"
+              max="6"
+              value={form.atrStopMultiplier}
+              onChange={(e) => setForm({ ...form, atrStopMultiplier: Number(e.target.value) })}
+              className="mt-1 w-full px-3 py-2 text-sm font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+            />
+            {issueFor('atrStopMultiplier') && (
+              <span className="block text-[11px] text-[#FCA5A5] mt-1">
+                {issueFor('atrStopMultiplier')}
+              </span>
+            )}
           </label>
 
           {/* Protection Guards Config Row */}

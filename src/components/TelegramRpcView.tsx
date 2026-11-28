@@ -9,7 +9,19 @@ interface TelegramRpcViewProps {
   onRequestUnlock: () => void;
 }
 
-const QUICK_COMMANDS = ['/status', '/balance', '/profit', '/pairs', '/locks', '/pause', '/resume', '/help'];
+const QUICK_COMMANDS = [
+  '/status',
+  '/health',
+  '/balance',
+  '/profit',
+  '/performance',
+  '/strategy',
+  '/reconcile',
+  '/locks',
+  '/pause',
+  '/resume',
+  '/help',
+];
 
 export function TelegramRpcView({
   telegram,

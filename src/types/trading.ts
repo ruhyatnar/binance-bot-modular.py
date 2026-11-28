@@ -41,12 +41,22 @@ export interface DepthSnapshot {
   lastUpdated: number;
 }
 
+export type StrategyPreset = 'VOLATILITY_BREAKOUT' | 'EMA_MACD_TREND' | 'BB_MEAN_REVERSION';
+export type PositionSizingMode = 'FIXED_QUOTE' | 'ATR_RISK_SCALED';
+
 export interface IndicatorSnapshot {
   rsi14: number;
   atr14: number;
   bbUpper: number;
   bbMiddle: number;
   bbLower: number;
+  ema9: number;
+  ema21: number;
+  macdLine: number;
+  macdSignal: number;
+  macdHistogram: number;
+  adx14: number;
+  volumeSpikeRatio: number;
 }
 
 export interface SymbolTicker {
@@ -160,9 +170,149 @@ export interface ApiErrorEnvelope {
   };
 }
 
+export interface EquityPoint {
+  timestamp: number;
+  equity: number;
+  pnl: number;
+}
+
+export interface SymbolPerformanceBreakdown {
+  symbol: string;
+  trades: number;
+  wins: number;
+  winRatePct: number;
+  netPnlUsdt: number;
+  feesUsdt: number;
+}
+
+export interface PerformanceSummary {
+  totalTrades: number;
+  closedTrades: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  grossProfitUsdt: number;
+  grossLossUsdt: number;
+  netPnlUsdt: number;
+  totalFeesUsdt: number;
+  profitFactor: number | null;
+  expectancyUsdt: number;
+  avgWinUsdt: number;
+  avgLossUsdt: number;
+  maxDrawdownUsdt: number;
+  maxDrawdownPct: number;
+  maxConsecutiveLosses: number;
+  bestTradeUsdt: number;
+  worstTradeUsdt: number;
+  equityCurve: EquityPoint[];
+  bySymbol: SymbolPerformanceBreakdown[];
+}
+
+export type BacktestInterval = '1m' | '5m' | '15m' | '1h';
+
+export interface BacktestRequest {
+  symbol: string;
+  interval: BacktestInterval;
+  limit: number;
+  preset: StrategyPreset;
+  initialCapitalUsdt: number;
+  quoteOrderUsdt: number;
+  takeProfitPct: number;
+  trailingStopPct: number;
+  gainThresholdPct: number;
+  maxRsiEntry: number;
+  feeRatePct: number;
+  slippageBps: number;
+  enableProtections: boolean;
+}
+
+export interface BacktestTrade {
+  id: number;
+  symbol: string;
+  entryTime: number;
+  exitTime: number;
+  entryPrice: number;
+  exitPrice: number;
+  quantity: number;
+  feeUsdt: number;
+  pnlUsdt: number;
+  pnlPct: number;
+  exitReason: 'TAKE_PROFIT' | 'TRAILING_STOP' | 'END_OF_DATA';
+  entryReason: string;
+}
+
+export interface BacktestResult {
+  symbol: string;
+  interval: BacktestInterval;
+  preset: StrategyPreset;
+  candleCount: number;
+  dataSource: 'BINANCE_HISTORICAL' | 'LOCAL_FALLBACK';
+  initialCapitalUsdt: number;
+  finalEquityUsdt: number;
+  totalReturnPct: number;
+  performance: PerformanceSummary;
+  trades: BacktestTrade[];
+  protectionTriggers: number;
+}
+
+export interface BacktestComparisonRow {
+  preset: StrategyPreset;
+  totalReturnPct: number;
+  finalEquityUsdt: number;
+  trades: number;
+  winRatePct: number;
+  profitFactor: number | null;
+  expectancyUsdt: number;
+  maxDrawdownPct: number;
+  protectionTriggers: number;
+}
+
+export interface BacktestComparisonResult {
+  symbol: string;
+  interval: BacktestInterval;
+  candleCount: number;
+  dataSource: 'BINANCE_HISTORICAL' | 'LOCAL_FALLBACK';
+  bestPreset: StrategyPreset;
+  rows: BacktestComparisonRow[];
+}
+
+export interface HealthReadinessResponse {
+  status: 'ok' | 'degraded';
+  uptimeSec: number;
+  executionMode: ExecutionMode;
+  marketFeedSource: MarketFeedSource;
+  wsApiConnected: boolean;
+  userDataStreamConnected: boolean;
+  isRunning: boolean;
+  circuitBreakerTripped: boolean;
+  activePositions: number;
+  trackedOrders: number;
+  activeLocks: number;
+  wsClients: number;
+  dbOk: boolean;
+  serverTime: number;
+}
+
+export interface ReconciliationReport {
+  timestamp: number;
+  mode: ExecutionMode;
+  initiator: string;
+  checkedSymbols: number;
+  exchangeOpenOrders: number;
+  localTrackedOrders: number;
+  prunedStaleOrders: number;
+  syncedTrades: number;
+  driftWarnings: string[];
+  status: 'CLEAN' | 'DRIFT_RESOLVED' | 'DEGRADED';
+}
+
 export interface BotConfig {
   symbols: string[];
   pairBlacklist: string[];
+  strategyPreset: StrategyPreset;
+  positionSizingMode: PositionSizingMode;
+  riskPerTradePct: number;
+  atrStopMultiplier: number;
   gainThresholdPct: number;
   rollingWindowSec: number;
   quoteOrderUsdt: number;
@@ -209,6 +359,7 @@ export interface SystemSnapshot {
   executionMode: ExecutionMode;
   marketFeedSource: MarketFeedSource;
   wsApiConnected: boolean;
+  userDataStreamConnected: boolean;
   binanceCredentialsConfigured: boolean;
   selectedSymbol: string;
   balanceUsdt: number;
@@ -219,6 +370,8 @@ export interface SystemSnapshot {
   totalFeesUsdt: number;
   config: BotConfig;
   protections: ProtectionsSnapshot;
+  analytics: PerformanceSummary;
+  lastReconciliation: ReconciliationReport | null;
   tickers: SymbolTicker[];
   activeDepth: DepthSnapshot;
   candlesBySymbol: Record<string, CandlePoint[]>;

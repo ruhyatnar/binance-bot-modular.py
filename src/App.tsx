@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  BarChart3,
   Lock,
   Menu,
   Pause,
@@ -24,15 +25,17 @@ import { CandlestickChart } from './components/CandlestickChart';
 import { OrderBookPanel } from './components/OrderBookPanel';
 import { ScreenerTable } from './components/ScreenerTable';
 import { OrdersRiskView } from './components/OrdersRiskView';
+import { BacktestAnalyticsView } from './components/BacktestAnalyticsView';
 import { TelegramRpcView } from './components/TelegramRpcView';
 import { PythonBundleView } from './components/PythonBundleView';
 import { OperatorAuthModal, PanicExitModal } from './components/OperatorAuthModal';
 
-type NavTab = 'terminal' | 'orders' | 'telegram' | 'python';
+type NavTab = 'terminal' | 'orders' | 'analytics' | 'telegram' | 'python';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Activity }> = [
   { id: 'terminal', label: 'Terminal Trading', icon: Activity },
   { id: 'orders', label: 'Pesanan & Risiko', icon: SlidersHorizontal },
+  { id: 'analytics', label: 'Backtest & Analitik', icon: BarChart3 },
   { id: 'telegram', label: 'Telegram RPC', icon: Terminal },
   { id: 'python', label: 'Paket Python VPS', icon: Server },
 ];
@@ -306,6 +309,17 @@ export default function App() {
         '/api/v1/telegram/command',
         { method: 'POST', body: JSON.stringify({ command }) },
         token
+      );
+    });
+  };
+
+  const handleReconcile = async () => {
+    await runProtected(async (token) => {
+      const data = await authFetch('/api/v1/reconcile', { method: 'POST' }, token);
+      const rep = data.report as { status?: string; prunedStaleOrders?: number } | undefined;
+      showNotice(
+        'ok',
+        `Rekonsiliasi selesai (${rep?.status ?? 'OK'} · ${rep?.prunedStaleOrders ?? 0} order stale dibersihkan).`
       );
     });
   };
@@ -630,6 +644,18 @@ export default function App() {
                         <span className="text-[#8B949E]">
                           RSI {activeTicker.indicators.rsi14.toFixed(1)}
                         </span>
+                        <span
+                          className={
+                            activeTicker.indicators.ema9 >= activeTicker.indicators.ema21
+                              ? 'text-[#4ADE80]'
+                              : 'text-[#F87171]'
+                          }
+                        >
+                          EMA {activeTicker.indicators.ema9 >= activeTicker.indicators.ema21 ? '▲' : '▼'}
+                        </span>
+                        <span className="text-[#8B949E] hidden sm:inline">
+                          ADX {activeTicker.indicators.adx14.toFixed(0)}
+                        </span>
                       </div>
                     )}
                   </div>
@@ -655,6 +681,7 @@ export default function App() {
                     tickers={snapshot.tickers}
                     candlesBySymbol={snapshot.candlesBySymbol}
                     selectedSymbol={snapshot.selectedSymbol}
+                    strategyPreset={snapshot.config.strategyPreset}
                     gainThresholdPct={snapshot.config.gainThresholdPct}
                     authenticated={authenticated}
                     onSelectSymbol={(sym) => void handleSelectSymbol(sym)}
@@ -722,6 +749,16 @@ export default function App() {
               onUnlockPair={handleUnlockPair}
               onCancelOrder={handleCancelOrder}
               onForceSell={handleForceSell}
+              onRequestUnlock={() => setAuthModalOpen(true)}
+            />
+          ) : activeTab === 'analytics' ? (
+            <BacktestAnalyticsView
+              config={snapshot.config}
+              selectedSymbol={snapshot.selectedSymbol}
+              analytics={snapshot.analytics}
+              lastReconciliation={snapshot.lastReconciliation}
+              authenticated={authenticated}
+              onReconcile={handleReconcile}
               onRequestUnlock={() => setAuthModalOpen(true)}
             />
           ) : activeTab === 'telegram' ? (

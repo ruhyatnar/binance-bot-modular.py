@@ -2,13 +2,19 @@ import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import type {
   ActivePosition,
+  BacktestComparisonResult,
+  BacktestRequest,
+  BacktestResult,
   BotConfig,
   CandlePoint,
   ExecutionMode,
+  HealthReadinessResponse,
   LogEntry,
   MarketFeedSource,
   PairLock,
+  PerformanceSummary,
   ProtectionsSnapshot,
+  ReconciliationReport,
   SymbolTicker,
   SystemSnapshot,
   TrackedOrder,
@@ -18,11 +24,16 @@ import {
   DEFAULT_EXCHANGE_FILTERS,
   LocalOrderBook,
   VolatilityDetector,
+  computeAdaptiveOrderQuote,
   computeIndicators,
   evaluateRiskGuardrails,
+  evaluateStrategySignal,
   evaluateTrailingStop,
   formatOrderPrice,
 } from '../engine/tradingLogic';
+import { computePerformanceAnalytics, tradesToCsv } from '../engine/analytics';
+import { runBacktest, runBacktestComparison } from '../engine/backtester';
+import { formatPrometheusMetrics } from '../engine/metrics';
 import { DEFAULT_PROTECTIONS_CONFIG, ProtectionManager } from '../engine/protections';
 import {
   TerminalOrderTracker,
@@ -32,7 +43,7 @@ import {
 } from '../engine/orderIdentity';
 import { normalizeSymbolList, validateBotConfig } from '../engine/validation';
 import { AuditDatabase } from './database';
-import { BinanceHybridClient } from './binanceClient';
+import { BinanceHybridClient, type UserDataStreamEvent } from './binanceClient';
 import { TelegramRpcService } from './telegramRpc';
 
 const DEFAULT_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT'];
@@ -48,6 +59,10 @@ const INITIAL_BASE_PRICES: Record<string, number> = {
 const DEFAULT_CONFIG: BotConfig = {
   symbols: DEFAULT_SYMBOLS,
   pairBlacklist: [],
+  strategyPreset: 'VOLATILITY_BREAKOUT',
+  positionSizingMode: 'FIXED_QUOTE',
+  riskPerTradePct: 1.0,
+  atrStopMultiplier: 2.0,
   gainThresholdPct: 2.5,
   rollingWindowSec: 300,
   quoteOrderUsdt: 150,
@@ -93,7 +108,10 @@ export class TradingEngine {
   private terminalOrders = new TerminalOrderTracker(500);
   private protections: ProtectionManager;
   private peakEquityUsdt = 10000.0;
+  private lastReconciliation: ReconciliationReport | null = null;
   private logs: LogEntry[] = [];
+  private readonly startedAt = Date.now();
+  private readonly jsonLogMode = (process.env.LOG_FORMAT ?? '').toLowerCase() === 'json';
 
   private marketWs: WebSocket | null = null;
   private marketWsConnected = false;
@@ -138,6 +156,13 @@ export class TradingEngine {
         getProfitSummary: () => this.formatProfitText(),
         getPairsSummary: () => this.formatPairsText(),
         getLocksSummary: () => this.formatLocksText(),
+        getPerformanceSummary: () => this.formatPerformanceText(),
+        getStrategySummary: () => this.formatStrategyText(),
+        getHealthSummary: () => this.formatHealthText(),
+        runReconciliation: async () => {
+          const report = await this.reconcileExchangeState('TelegramRPC');
+          return this.formatReconciliationText(report);
+        },
         lockPairCommand: (symbol: string, minutes: number, reason: string) => {
           const lock = this.lockPair(symbol, minutes, reason, 'MANUAL');
           return `Kunci aktif [${lock.id}] untuk ${lock.symbol} selama ${minutes} menit.\nAlasan: ${lock.reason}`;
@@ -178,7 +203,11 @@ export class TradingEngine {
 
   public start(): void {
     void this.fetchBinanceHistoricalKlines();
+    void this.reconcileExchangeState('StartupSync');
     this.connectBinancePublicStream();
+    if (this.binance.hasCredentials() && this.config.executionMode !== 'PAPER') {
+      this.binance.startUserDataStream((ev) => void this.handleUserDataEvent(ev));
+    }
     this.telegram.startPolling();
 
     this.tickTimer = setInterval(() => {
@@ -277,6 +306,7 @@ export class TradingEngine {
       clearTimeout(this.marketWsReconnectTimer);
       this.marketWsReconnectTimer = null;
     }
+    this.binance.stopUserDataStream();
     this.telegram.stopPolling();
     if (this.marketWs) {
       this.marketWs.close();
@@ -300,15 +330,26 @@ export class TradingEngine {
   }
 
   private log(level: LogEntry['level'], module: string, message: string): void {
-    this.logs.push({
+    const entry: LogEntry = {
       id: crypto.randomUUID(),
       timestamp: Date.now(),
       level,
       module,
       message,
-    });
+    };
+    this.logs.push(entry);
     if (this.logs.length > 100) {
       this.logs.shift();
+    }
+    if (this.jsonLogMode) {
+      console.log(
+        JSON.stringify({
+          ts: new Date(entry.timestamp).toISOString(),
+          level: entry.level,
+          module: entry.module,
+          msg: entry.message,
+        })
+      );
     }
   }
 
@@ -564,8 +605,22 @@ export class TradingEngine {
       );
       this.change5m.set(sym, Number(res.gainPct.toFixed(2)));
 
+      const series = this.candles.get(sym) ?? [];
+      const indicators = computeIndicators(series);
+      const strategyEval =
+        this.config.strategyPreset === 'VOLATILITY_BREAKOUT'
+          ? { triggered: res.triggered, reason: `Lonjakan +${res.gainPct.toFixed(2)}% dalam ${this.config.rollingWindowSec}s` }
+          : evaluateStrategySignal({
+              preset: this.config.strategyPreset,
+              candles: series,
+              indicators,
+              recentGainPct: res.gainPct,
+              gainThresholdPct: this.config.gainThresholdPct,
+              maxRsiEntry: this.config.maxRsiEntry,
+            });
+
       if (
-        res.triggered &&
+        strategyEval.triggered &&
         this.isRunning &&
         !this.circuitBreakerTripped &&
         !this.config.pairBlacklist.includes(sym) &&
@@ -573,8 +628,8 @@ export class TradingEngine {
       ) {
         this.log(
           'SIGNAL',
-          'VolatilityScreener',
-          `Lonjakan momentum terdeteksi pada ${sym} (+${res.gainPct.toFixed(2)}% dalam ${this.config.rollingWindowSec}s @ ${depth.midPrice}).`
+          'StrategyScreener',
+          `Sinyal [${this.config.strategyPreset}] pada ${sym}: ${strategyEval.reason} @ ${depth.midPrice}.`
         );
         await this.attemptMomentumEntry(sym, depth.midPrice, depth.spreadBps, 'AUTO_SCREENER');
       }
@@ -743,20 +798,31 @@ export class TradingEngine {
       return { ok: false, message: risk.reason ?? 'Ditolak oleh Risk Guardrails' };
     }
 
+    const sizing = computeAdaptiveOrderQuote({
+      mode: this.config.positionSizingMode,
+      fixedQuoteUsdt: this.config.quoteOrderUsdt,
+      balanceUsdt: this.balanceUsdt,
+      price: midPrice,
+      atr14: ind.atr14,
+      riskPerTradePct: this.config.riskPerTradePct,
+      atrStopMultiplier: this.config.atrStopMultiplier,
+    });
+    const orderQuoteUsdt = Math.max(10, sizing.quoteUsdt);
+
     const book = this.books.get(sym);
     const slippage = book
-      ? book.estimateBuySlippageBps(this.config.quoteOrderUsdt)
+      ? book.estimateBuySlippageBps(orderQuoteUsdt)
       : { avgPrice: midPrice, slippageBps: 0 };
     const refPrice = slippage.avgPrice > 0 ? slippage.avgPrice : midPrice;
 
     // Reserve notional while BUY order is OPEN_IN_FLIGHT
-    this.inFlightEntryNotional.set(sym, this.config.quoteOrderUsdt);
+    this.inFlightEntryNotional.set(sym, orderQuoteUsdt);
     const buyCid = buildClientOrderId('vol', sym);
 
     try {
       const buyFill = await this.binance.placeMarketBuy(
         sym,
-        this.config.quoteOrderUsdt,
+        orderQuoteUsdt,
         refPrice,
         this.config.executionMode,
         buyCid
@@ -1196,6 +1262,315 @@ export class TradingEngine {
     return ['Pair USDT Dipantau:', ...lines].join('\n');
   }
 
+  public getAnalytics(): PerformanceSummary {
+    return computePerformanceAnalytics(this.db.listTrades(200), this.initialBalanceUsdt);
+  }
+
+  public exportTradesCsv(): string {
+    return tradesToCsv(this.db.listTrades(500));
+  }
+
+  private async fetchCandlesForBacktest(
+    sym: string,
+    interval: BacktestRequest['interval'],
+    limit: number
+  ): Promise<{ candles: CandlePoint[]; dataSource: 'BINANCE_HISTORICAL' | 'LOCAL_FALLBACK' }> {
+    let candles: CandlePoint[] = [];
+    let dataSource: 'BINANCE_HISTORICAL' | 'LOCAL_FALLBACK' = 'LOCAL_FALLBACK';
+
+    try {
+      const url = `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(sym)}&interval=${encodeURIComponent(interval)}&limit=${limit}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+      if (res.ok) {
+        const rows = (await res.json()) as Array<Array<string | number>>;
+        if (Array.isArray(rows) && rows.length >= 30) {
+          candles = rows.map((r) => ({
+            time: Math.floor(Number(r[0]) / 1000),
+            open: parseFloat(String(r[1])),
+            high: parseFloat(String(r[2])),
+            low: parseFloat(String(r[3])),
+            close: parseFloat(String(r[4])),
+            volume: parseFloat(String(r[5])),
+          }));
+          dataSource = 'BINANCE_HISTORICAL';
+        }
+      }
+    } catch {
+      // Fallback gracefully to local candles if external API unreachable
+    }
+
+    if (candles.length < 30) {
+      candles = [...(this.candles.get(sym) ?? [])];
+      dataSource = 'LOCAL_FALLBACK';
+    }
+
+    return { candles, dataSource };
+  }
+
+  public async runHistoricalBacktest(req: BacktestRequest): Promise<BacktestResult> {
+    const sym = req.symbol.trim().toUpperCase();
+    const limit = Math.max(40, Math.min(500, Math.round(req.limit || 240)));
+    const { candles, dataSource } = await this.fetchCandlesForBacktest(sym, req.interval, limit);
+
+    const result = runBacktest(candles, { ...req, symbol: sym, limit }, this.config.protections, dataSource);
+    this.log(
+      'INFO',
+      'Backtester',
+      `Backtest ${sym} (${req.interval}, ${result.candleCount} candle, ${req.preset}) selesai: Return ${result.totalReturnPct >= 0 ? '+' : ''}${result.totalReturnPct}%, ${result.trades.length} transaksi.`
+    );
+    return result;
+  }
+
+  public async runHistoricalBacktestComparison(
+    baseReq: Omit<BacktestRequest, 'preset'>
+  ): Promise<BacktestComparisonResult> {
+    const sym = baseReq.symbol.trim().toUpperCase();
+    const limit = Math.max(40, Math.min(500, Math.round(baseReq.limit || 240)));
+    const { candles, dataSource } = await this.fetchCandlesForBacktest(sym, baseReq.interval, limit);
+
+    const result = runBacktestComparison(
+      candles,
+      { ...baseReq, symbol: sym, limit },
+      this.config.protections,
+      dataSource
+    );
+    this.log(
+      'INFO',
+      'Backtester',
+      `Perbandingan 3 preset ${sym} (${baseReq.interval}, ${result.candleCount} candle) selesai — terbaik: ${result.bestPreset}.`
+    );
+    return result;
+  }
+
+  private async handleUserDataEvent(ev: UserDataStreamEvent): Promise<void> {
+    if (ev.eventType === 'outboundAccountPosition' && ev.asset === 'USDT' && Number.isFinite(ev.free)) {
+      this.balanceUsdt = Number(ev.free.toFixed(2));
+      this.broadcast();
+      return;
+    }
+
+    if (ev.eventType !== 'executionReport') return;
+    const status = ev.orderStatus.toUpperCase();
+    const tracked = this.trackedOrders.get(ev.orderId);
+
+    if (status === 'FILLED' || status === 'CANCELED' || status === 'EXPIRED' || status === 'REJECTED') {
+      this.terminalOrders.markTerminal(ev.orderId, ev.clientOrderId, ev.eventTime);
+      if (tracked) {
+        this.trackedOrders.delete(ev.orderId);
+      }
+
+      const pos = this.activePositions.get(ev.symbol);
+      if (status === 'FILLED' && pos && pos.takeProfitOrderId === ev.orderId) {
+        const fillPrice = ev.lastFilledPrice > 0 ? ev.lastFilledPrice : pos.takeProfitPrice;
+        const quoteTotal = ev.cumulativeQuoteQty > 0 ? ev.cumulativeQuoteQty : fillPrice * pos.quantity;
+        const sellFee = Number((quoteTotal * (this.config.feeRatePct / 100)).toFixed(4));
+        const entryFee = Number((pos.quoteSpent * (this.config.feeRatePct / 100)).toFixed(4));
+        const netPnl = Number((quoteTotal - pos.quoteSpent - sellFee - entryFee).toFixed(2));
+
+        this.dailyPnlUsdt = Number((this.dailyPnlUsdt + netPnl).toFixed(2));
+        this.totalFeesUsdt = Number((this.totalFeesUsdt + sellFee).toFixed(4));
+        this.activePositions.delete(ev.symbol);
+        this.db.deletePosition(ev.symbol);
+
+        this.db.recordTrade({
+          orderId: ev.orderId,
+          clientOrderId: ev.clientOrderId,
+          symbol: ev.symbol,
+          side: 'SELL',
+          price: fillPrice,
+          quantity: ev.executedQty > 0 ? ev.executedQty : pos.quantity,
+          feeUsdt: sellFee,
+          pnlUsdt: netPnl,
+          status: 'TAKE_PROFIT_FILLED_WS',
+          transport: 'WS_FAST_PATH',
+          timestamp: ev.eventTime,
+        });
+        this.log(
+          'EXEC',
+          'UserStream',
+          `[executionReport] TP #${ev.orderId} (${ev.symbol}) FILLED @ ${fillPrice} | Net PnL: ${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(2)} USDT`
+        );
+      } else if (status === 'CANCELED' || status === 'EXPIRED') {
+        if (pos && pos.takeProfitOrderId === ev.orderId) {
+          pos.takeProfitOrderId = null;
+          this.db.savePosition(pos);
+        }
+        this.log('WARN', 'UserStream', `[executionReport] Order #${ev.orderId} (${ev.symbol}) -> ${status}`);
+      }
+      this.broadcast();
+    } else if (status === 'PARTIALLY_FILLED') {
+      this.log(
+        'INFO',
+        'UserStream',
+        `[executionReport] Order #${ev.orderId} (${ev.symbol}) PARTIALLY_FILLED (${ev.executedQty} @ ${ev.lastFilledPrice})`
+      );
+      this.broadcast();
+    }
+  }
+
+  public getHealthReadiness(wsClients = 0): HealthReadinessResponse {
+    let dbOk = true;
+    try {
+      this.db.listTrades(1);
+    } catch {
+      dbOk = false;
+    }
+    const uptimeSec = Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000));
+    const prot = this.getProtections();
+    return {
+      status: dbOk && !this.circuitBreakerTripped ? 'ok' : 'degraded',
+      uptimeSec,
+      executionMode: this.config.executionMode,
+      marketFeedSource: this.marketFeedSource,
+      wsApiConnected: this.binance.isWsApiConnected(),
+      userDataStreamConnected: this.binance.isUserDataStreamConnected(),
+      isRunning: this.isRunning,
+      circuitBreakerTripped: this.circuitBreakerTripped,
+      activePositions: this.activePositions.size,
+      trackedOrders: this.trackedOrders.size,
+      activeLocks: prot.locks.length,
+      wsClients,
+      dbOk,
+      serverTime: Date.now(),
+    };
+  }
+
+  public getPrometheusMetrics(wsClients = 0): string {
+    const uptimeSec = Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000));
+    return formatPrometheusMetrics(this.getSnapshot(), uptimeSec, wsClients);
+  }
+
+  private formatHealthText(): string {
+    const h = this.getHealthReadiness(0);
+    const hrs = Math.floor(h.uptimeSec / 3600);
+    const mins = Math.floor((h.uptimeSec % 3600) / 60);
+    const secs = h.uptimeSec % 60;
+    return [
+      `Kesehatan Sistem: ${h.status.toUpperCase()} | Uptime: ${hrs}j ${mins}m ${secs}d`,
+      `Mode: ${h.executionMode} | Feed: ${h.marketFeedSource}`,
+      `WS Execution API: ${h.wsApiConnected ? 'TERHUBUNG' : 'OFF'} | User Data Stream: ${h.userDataStreamConnected ? 'TERHUBUNG' : 'OFF (Paper/No Key)'}`,
+      `Position Sizing: ${this.config.positionSizingMode} (Risk ${this.config.riskPerTradePct}%, ATR ${this.config.atrStopMultiplier}x) | SQLite: ${h.dbOk ? 'OK' : 'ERROR'}`,
+    ].join('\n');
+  }
+
+  public async reconcileExchangeState(initiator = 'Operator'): Promise<ReconciliationReport> {
+    const symbols = this.getActiveUniverseSymbols();
+    const driftWarnings: string[] = [];
+    let exchangeOpenOrders = 0;
+    let prunedStaleOrders = 0;
+    let syncedTrades = 0;
+    let degraded = false;
+
+    if (this.config.executionMode === 'PAPER' || !this.binance.hasCredentials()) {
+      // Verify local consistency between activePositions and trackedOrders
+      for (const [orderId, ord] of Array.from(this.trackedOrders.entries())) {
+        if (this.terminalOrders.isTerminal(orderId, ord.clientOrderId)) {
+          this.trackedOrders.delete(orderId);
+          prunedStaleOrders++;
+          driftWarnings.push(`Order terminal #${orderId} (${ord.symbol}) dibersihkan dari pelacak lokal.`);
+        }
+      }
+      for (const pos of this.activePositions.values()) {
+        if (pos.takeProfitOrderId && !this.trackedOrders.has(pos.takeProfitOrderId)) {
+          driftWarnings.push(`Posisi ${pos.symbol} memiliki referensi TP #${pos.takeProfitOrderId} yang tidak lagi terbuka.`);
+        }
+      }
+      exchangeOpenOrders = this.trackedOrders.size;
+    } else {
+      for (const sym of symbols) {
+        try {
+          const remoteOpen = await this.binance.fetchOpenOrders(sym);
+          exchangeOpenOrders += remoteOpen.length;
+          const remoteIds = new Set(remoteOpen.map((o) => Number(o.orderId)));
+
+          for (const [orderId, ord] of Array.from(this.trackedOrders.entries())) {
+            if (ord.symbol === sym && !remoteIds.has(orderId)) {
+              this.terminalOrders.markTerminal(orderId, ord.clientOrderId);
+              this.trackedOrders.delete(orderId);
+              prunedStaleOrders++;
+              driftWarnings.push(`Order lokal #${orderId} (${sym}) tidak ditemukan di Binance — ditandai terminal.`);
+            }
+          }
+
+          const recent = await this.binance.fetchMyTradesBounded(sym, 2);
+          syncedTrades += recent.length;
+        } catch (err) {
+          degraded = true;
+          driftWarnings.push(`Gagal rekonsiliasi ${sym}: ${(err as Error).message}`);
+        }
+      }
+    }
+
+    const status: ReconciliationReport['status'] = degraded
+      ? 'DEGRADED'
+      : prunedStaleOrders > 0 || driftWarnings.length > 0
+        ? 'DRIFT_RESOLVED'
+        : 'CLEAN';
+
+    const report: ReconciliationReport = {
+      timestamp: Date.now(),
+      mode: this.config.executionMode,
+      initiator,
+      checkedSymbols: symbols.length,
+      exchangeOpenOrders,
+      localTrackedOrders: this.trackedOrders.size,
+      prunedStaleOrders,
+      syncedTrades,
+      driftWarnings,
+      status,
+    };
+
+    this.lastReconciliation = report;
+    this.log(
+      status === 'DEGRADED' ? 'WARN' : 'INFO',
+      'Reconciler',
+      `Rekonsiliasi (${initiator}/${report.mode}): ${status} · ${symbols.length} pair, ${prunedStaleOrders} order stale dibersihkan.`
+    );
+    this.broadcast();
+    return report;
+  }
+
+  private formatPerformanceText(): string {
+    const perf = this.getAnalytics();
+    const pf = perf.profitFactor !== null ? perf.profitFactor.toFixed(2) : 'N/A';
+    const lines = [
+      `Ringkasan Performa (${perf.closedTrades} transaksi tertutup):`,
+      `Win Rate: ${perf.winRatePct.toFixed(1)}% (${perf.wins}W / ${perf.losses}L) | Profit Factor: ${pf}`,
+      `Net PnL: ${perf.netPnlUsdt >= 0 ? '+' : ''}${perf.netPnlUsdt.toFixed(2)} USDT | Expectancy: ${perf.expectancyUsdt >= 0 ? '+' : ''}${perf.expectancyUsdt.toFixed(2)} USDT`,
+      `Max Drawdown: ${perf.maxDrawdownPct.toFixed(2)}% | Max Loss Streak: ${perf.maxConsecutiveLosses}`,
+    ];
+    if (perf.bySymbol.length > 0) {
+      lines.push('Breakdown Pair:');
+      for (const s of perf.bySymbol.slice(0, 5)) {
+        lines.push(`- ${s.symbol}: ${s.netPnlUsdt >= 0 ? '+' : ''}${s.netPnlUsdt.toFixed(2)} USDT (${s.trades} tr, WR ${s.winRatePct}%)`);
+      }
+    }
+    return lines.join('\n');
+  }
+
+  private formatStrategyText(): string {
+    const sym = this.selectedSymbol;
+    const ind = computeIndicators(this.candles.get(sym) ?? []);
+    return [
+      `Preset Strategi Aktif: ${this.config.strategyPreset}`,
+      `Pair Fokus (${sym}): EMA9 ${ind.ema9} vs EMA21 ${ind.ema21} (${ind.ema9 >= ind.ema21 ? 'BULLISH' : 'BEARISH'})`,
+      `RSI-14: ${ind.rsi14} | MACD Hist: ${ind.macdHistogram} | ADX-14: ${ind.adx14} | Vol Spike: ${ind.volumeSpikeRatio}x`,
+      `TP: +${this.config.takeProfitPct}% | Trailing SL: -${this.config.trailingStopPct}% | Ambang 5m: +${this.config.gainThresholdPct}%`,
+    ].join('\n');
+  }
+
+  private formatReconciliationText(r: ReconciliationReport): string {
+    const lines = [
+      `Laporan Rekonsiliasi (${r.status} · Mode ${r.mode}):`,
+      `Pair diperiksa: ${r.checkedSymbols} | Exchange Open: ${r.exchangeOpenOrders} | Lokal Tracked: ${r.localTrackedOrders}`,
+      `Order stale dibersihkan: ${r.prunedStaleOrders} | Trade tersinkron: ${r.syncedTrades}`,
+    ];
+    if (r.driftWarnings.length > 0) {
+      lines.push('Catatan:', ...r.driftWarnings.slice(0, 4).map((w) => `- ${w}`));
+    }
+    return lines.join('\n');
+  }
+
   private formatLocksText(): string {
     const prot = this.getProtections();
     const guardLines = prot.guards.map(
@@ -1227,6 +1602,14 @@ export class TradingEngine {
       const activeLock = this.protections.findActiveLock(sym, now);
       const blacklisted = this.config.pairBlacklist.includes(sym);
       const retained = !this.config.symbols.includes(sym) && this.activePositions.has(sym);
+      const stratEval = evaluateStrategySignal({
+        preset: this.config.strategyPreset,
+        candles: series,
+        indicators: ind,
+        recentGainPct: gain5m,
+        gainThresholdPct: this.config.gainThresholdPct,
+        maxRsiEntry: this.config.maxRsiEntry,
+      });
       return {
         symbol: sym,
         price: snap?.midPrice ?? series[series.length - 1]?.close ?? 0,
@@ -1236,7 +1619,7 @@ export class TradingEngine {
         spreadBps: Number((snap?.spreadBps ?? 0).toFixed(2)),
         indicators: ind,
         cooldownUntil: this.detector.getCooldownUntil(sym),
-        signalTriggered: !blacklisted && !activeLock && gain5m >= this.config.gainThresholdPct,
+        signalTriggered: !blacklisted && !activeLock && stratEval.triggered,
         locked: activeLock !== null,
         lockReason: activeLock?.reason ?? null,
         blacklisted,
@@ -1250,12 +1633,16 @@ export class TradingEngine {
       candlesBySymbol[sym] = this.candles.get(sym) ?? [];
     }
 
+    const tradeHistory = this.db.listTrades(40);
+    const analytics = computePerformanceAnalytics(this.db.listTrades(200), this.initialBalanceUsdt);
+
     return {
       isRunning: this.isRunning,
       circuitBreakerTripped: this.circuitBreakerTripped,
       executionMode: this.config.executionMode,
       marketFeedSource: this.marketFeedSource,
       wsApiConnected: this.binance.isWsApiConnected(),
+      userDataStreamConnected: this.binance.isUserDataStreamConnected(),
       binanceCredentialsConfigured: this.binance.hasCredentials(),
       selectedSymbol: this.selectedSymbol,
       balanceUsdt: this.balanceUsdt,
@@ -1266,12 +1653,14 @@ export class TradingEngine {
       totalFeesUsdt: this.totalFeesUsdt,
       config: this.config,
       protections: this.protections.getSnapshot(now, ddPct),
+      analytics,
+      lastReconciliation: this.lastReconciliation,
       tickers,
       activeDepth: activeBook.getSnapshot(10),
       candlesBySymbol,
       trackedOrders: Array.from(this.trackedOrders.values()),
       activePositions: Array.from(this.activePositions.values()),
-      tradeHistory: this.db.listTrades(40),
+      tradeHistory,
       logs: [...this.logs],
       telegram: this.telegram.getStatus(),
       serverTime: now,

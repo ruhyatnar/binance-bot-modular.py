@@ -17,6 +17,10 @@ import { DEFAULT_PROTECTIONS_CONFIG } from './protections';
 const baseConfig: BotConfig = {
   symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'],
   pairBlacklist: [],
+  strategyPreset: 'VOLATILITY_BREAKOUT',
+  positionSizingMode: 'FIXED_QUOTE',
+  riskPerTradePct: 1.0,
+  atrStopMultiplier: 2.0,
   gainThresholdPct: 2.5,
   rollingWindowSec: 300,
   quoteOrderUsdt: 100,
