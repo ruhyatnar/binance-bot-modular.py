@@ -1,0 +1,31 @@
+[Unit]
+Description=Binance Modular Full-Stack Trading Bot Service (Bare-Metal v3)
+After=network-online.target chrony.service
+Wants=network-online.target chrony.service
+
+[Service]
+Type=simple
+User=binancebot
+Group=binancebot
+WorkingDirectory=/opt/binance_bot
+ExecStart=/opt/binance_bot/venv/bin/python main.py
+
+# Resilient auto-restart
+Restart=always
+RestartSec=5
+
+# High file-descriptor ceiling for WebSocket streams
+LimitNOFILE=65535
+
+# Hardening & privilege minimization
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/binance_bot/data
+
+# Unbuffered production logs
+Environment=PYTHONUNBUFFERED=1
+Environment=ENVIRONMENT=production
+
+[Install]
+WantedBy=multi-user.target

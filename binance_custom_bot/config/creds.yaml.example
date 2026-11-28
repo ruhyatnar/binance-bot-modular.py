@@ -1,0 +1,19 @@
+# Copy this file to config/creds.yaml and lock permissions:
+#   chmod 600 /opt/binance_bot/config/creds.yaml
+# NEVER commit creds.yaml to Git.
+
+binance:
+  # Restrict API key to Spot Trading only, disable Withdrawals, enable VPS IP Whitelist
+  api_key: "YOUR_BINANCE_SPOT_API_KEY"
+  api_secret: "YOUR_BINANCE_SPOT_API_SECRET"
+
+security:
+  # Generate via: python3 -c "import secrets; print(secrets.token_hex(32))"
+  jwt_secret: "REPLACE_WITH_64_HEX_CHAR_RANDOM_SECRET"
+  # Operator password for /api/v1/auth/login (hashed on startup via PBKDF2/scrypt)
+  operator_passcode: "REPLACE_WITH_STRONG_OPERATOR_PASSCODE"
+
+telegram:
+  enabled: true
+  bot_token: "YOUR_TELEGRAM_BOT_TOKEN"
+  allowed_chat_id: "YOUR_NUMERIC_TELEGRAM_CHAT_ID"

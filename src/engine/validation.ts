@@ -1,0 +1,216 @@
+import type { BotConfig, ValidationIssue } from '../types/trading';
+
+const SYMBOL_REGEX = /^[A-Z0-9]{2,12}USDT$/;
+
+export function normalizeSymbolList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().toUpperCase();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+export function isNonLoopbackHost(host: string): boolean {
+  const clean = host.trim().toLowerCase();
+  return clean !== '127.0.0.1' && clean !== 'localhost' && clean !== '::1';
+}
+
+export function validateNonLoopbackBind(
+  host: string,
+  hasAuthConfigured: boolean
+): { ok: boolean; error?: string } {
+  if (isNonLoopbackHost(host) && !hasAuthConfigured) {
+    return {
+      ok: false,
+      error: `Menolak bind pada host non-loopback '${host}' tanpa autentikasi operator aktif.`,
+    };
+  }
+  return { ok: true };
+}
+
+function checkRange(
+  issues: ValidationIssue[],
+  field: string,
+  value: unknown,
+  min: number,
+  max: number,
+  label: string,
+  integerOnly = false
+): void {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    issues.push({ field, message: `${label} harus berupa angka valid.` });
+    return;
+  }
+  if (integerOnly && !Number.isInteger(value)) {
+    issues.push({ field, message: `${label} harus berupa bilangan bulat.` });
+    return;
+  }
+  if (value < min || value > max) {
+    issues.push({ field, message: `${label} harus berada di antara ${min} hingga ${max}.` });
+  }
+}
+
+/**
+ * Strict field-level validator for BotConfig before persisting or applying to the live engine.
+ */
+export function validateBotConfig(cfg: Partial<BotConfig>): ValidationIssue[] {
+  const issues: ValidationIssue[] = [];
+
+  if (cfg.symbols !== undefined) {
+    if (!Array.isArray(cfg.symbols) || cfg.symbols.length === 0) {
+      issues.push({ field: 'symbols', message: 'Minimal satu pair USDT aktif harus terdaftar.' });
+    } else {
+      const seen = new Set<string>();
+      for (const s of cfg.symbols) {
+        const clean = String(s).trim().toUpperCase();
+        if (!SYMBOL_REGEX.test(clean)) {
+          issues.push({
+            field: 'symbols',
+            message: `Format pair '${s}' tidak valid (harus berakhiran USDT, mis. BTCUSDT).`,
+          });
+        }
+        if (seen.has(clean)) {
+          issues.push({ field: 'symbols', message: `Pair duplikat ditemukan: ${clean}.` });
+        }
+        seen.add(clean);
+      }
+    }
+  }
+
+  if (cfg.pairBlacklist !== undefined) {
+    if (!Array.isArray(cfg.pairBlacklist)) {
+      issues.push({ field: 'pairBlacklist', message: 'Daftar blacklist harus berupa array simbol.' });
+    } else {
+      for (const s of cfg.pairBlacklist) {
+        const clean = String(s).trim().toUpperCase();
+        if (clean && !SYMBOL_REGEX.test(clean)) {
+          issues.push({
+            field: 'pairBlacklist',
+            message: `Simbol blacklist '${s}' tidak valid (harus berakhiran USDT, mis. XRPUSDT).`,
+          });
+        }
+      }
+    }
+  }
+
+  if (cfg.gainThresholdPct !== undefined) {
+    checkRange(issues, 'gainThresholdPct', cfg.gainThresholdPct, 0.2, 25, 'Ambang lonjakan 5m (%)');
+  }
+  if (cfg.rollingWindowSec !== undefined) {
+    checkRange(issues, 'rollingWindowSec', cfg.rollingWindowSec, 30, 1800, 'Jendela geser (detik)', true);
+  }
+  if (cfg.quoteOrderUsdt !== undefined) {
+    checkRange(issues, 'quoteOrderUsdt', cfg.quoteOrderUsdt, 10, 10000, 'Alokasi per order (USDT)');
+  }
+  if (cfg.takeProfitPct !== undefined) {
+    checkRange(issues, 'takeProfitPct', cfg.takeProfitPct, 0.5, 50, 'Target Take-Profit (%)');
+  }
+  if (cfg.trailingStopPct !== undefined) {
+    checkRange(issues, 'trailingStopPct', cfg.trailingStopPct, 0.2, 20, 'Trailing Stop-Loss (%)');
+  }
+
+  if (
+    typeof cfg.takeProfitPct === 'number' &&
+    typeof cfg.trailingStopPct === 'number' &&
+    Number.isFinite(cfg.takeProfitPct) &&
+    Number.isFinite(cfg.trailingStopPct) &&
+    cfg.trailingStopPct >= cfg.takeProfitPct
+  ) {
+    issues.push({
+      field: 'trailingStopPct',
+      message: 'Trailing Stop-Loss (%) harus lebih kecil dari Target Take-Profit (%).',
+    });
+  }
+
+  if (cfg.orphanTimeoutSec !== undefined) {
+    checkRange(issues, 'orphanTimeoutSec', cfg.orphanTimeoutSec, 15, 3600, 'Orphan Timeout (detik)', true);
+  }
+  if (cfg.maxConcurrentPositions !== undefined) {
+    checkRange(
+      issues,
+      'maxConcurrentPositions',
+      cfg.maxConcurrentPositions,
+      1,
+      10,
+      'Max posisi bersamaan',
+      true
+    );
+  }
+  if (cfg.maxDailyLossUsdt !== undefined) {
+    checkRange(issues, 'maxDailyLossUsdt', cfg.maxDailyLossUsdt, 10, 50000, 'Batas rugi harian (USDT)');
+  }
+  if (cfg.maxSpreadBps !== undefined) {
+    checkRange(issues, 'maxSpreadBps', cfg.maxSpreadBps, 2, 200, 'Batas spread (bps)');
+  }
+  if (cfg.maxRsiEntry !== undefined) {
+    checkRange(issues, 'maxRsiEntry', cfg.maxRsiEntry, 50, 95, 'Batas RSI-14');
+  }
+  if (cfg.cooldownSeconds !== undefined) {
+    checkRange(issues, 'cooldownSeconds', cfg.cooldownSeconds, 10, 3600, 'Cooldown sinyal (detik)', true);
+  }
+  if (cfg.feeRatePct !== undefined) {
+    checkRange(issues, 'feeRatePct', cfg.feeRatePct, 0, 0.5, 'Fee Spot (%)');
+  }
+
+  if (cfg.executionMode !== undefined) {
+    if (!['PAPER', 'TESTNET', 'MAINNET'].includes(cfg.executionMode)) {
+      issues.push({ field: 'executionMode', message: 'Mode eksekusi harus PAPER, TESTNET, atau MAINNET.' });
+    }
+  }
+
+  if (cfg.protections !== undefined) {
+    const p = cfg.protections;
+    checkRange(
+      issues,
+      'protections.cooldownCandles',
+      p.cooldownCandles,
+      0,
+      500,
+      'Cooldown candles',
+      true
+    );
+    checkRange(
+      issues,
+      'protections.stoplossGuardLimit',
+      p.stoplossGuardLimit,
+      1,
+      50,
+      'Batas StoplossGuard',
+      true
+    );
+    checkRange(
+      issues,
+      'protections.stoplossGuardLookbackMins',
+      p.stoplossGuardLookbackMins,
+      5,
+      1440,
+      'Lookback StoplossGuard (menit)',
+      true
+    );
+    checkRange(
+      issues,
+      'protections.stoplossGuardStopMins',
+      p.stoplossGuardStopMins,
+      5,
+      1440,
+      'Durasi kunci StoplossGuard (menit)',
+      true
+    );
+    checkRange(
+      issues,
+      'protections.maxDrawdownStopPct',
+      p.maxDrawdownStopPct,
+      0.5,
+      100,
+      'Batas MaxDrawdown (%)'
+    );
+  }
+
+  return issues;
+}

@@ -1,0 +1,48 @@
+# Binance Modular Algorithmic Bot — Production Configuration (Bare-Metal v3)
+exchange:
+  testnet: true
+  default_quote: "USDT"
+  pairs:
+    - "BTCUSDT"
+    - "ETHUSDT"
+    - "SOLUSDT"
+    - "BNBUSDT"
+    - "XRPUSDT"
+  pair_blacklist: []
+
+strategy:
+  gain_threshold_pct: 2.5
+  rolling_window_seconds: 300
+  cooldown_seconds: 180
+  quote_order_usdt: 100.0
+  take_profit_pct: 4.5
+  trailing_stop_pct: 1.5
+  orphan_timeout_seconds: 90.0
+  fee_rate_pct: 0.1
+
+risk_guardrails:
+  max_concurrent_positions: 3
+  max_daily_loss_usdt: 150.0
+  max_spread_bps: 25.0
+  max_rsi_entry: 78.0
+
+protections:
+  cooldown_enabled: true
+  cooldown_minutes: 10
+  stoploss_guard_enabled: true
+  stoploss_lookback_minutes: 60
+  stoploss_trade_limit: 3
+  stoploss_lock_minutes: 30
+  max_drawdown_enabled: true
+  max_drawdown_pct: 5.0
+  max_drawdown_lock_minutes: 60
+
+server:
+  # Bind exclusively to loopback; expose remotely via SSH Tunnel or TLS Reverse Proxy
+  host: "127.0.0.1"
+  allow_remote_bind: false
+  port: 8000
+  ws_broadcast_interval_sec: 0.3
+
+database:
+  sqlite_path: "/opt/binance_bot/data/bot_audit.db"
