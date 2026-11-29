@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import secrets
 import threading
@@ -88,25 +89,41 @@ class JwtAuthManager:
 
     def __init__(self, jwt_secret: str, operator_passcode: str):
         self.jwt_secret = jwt_secret or secrets.token_hex(32)
-        self.operator_passcode = operator_passcode
+        self._passcode_salt = secrets.token_bytes(16)
+        self._passcode_hash: Optional[bytes] = (
+            self._derive_passcode_hash(operator_passcode, self._passcode_salt)
+            if operator_passcode
+            else None
+        )
         self.login_limiter = LoginRateLimiter()
 
+    @staticmethod
+    def _derive_passcode_hash(passcode: str, salt: bytes) -> bytes:
+        return hashlib.scrypt(passcode.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+
     def verify_passcode(self, provided: str) -> bool:
-        if not self.operator_passcode:
+        if self._passcode_hash is None or not isinstance(provided, str) or not provided:
             return False
-        return hmac.compare_digest(provided.encode("utf-8"), self.operator_passcode.encode("utf-8"))
+        candidate = self._derive_passcode_hash(provided, self._passcode_salt)
+        return hmac.compare_digest(candidate, self._passcode_hash)
 
     def issue_token(self, ttl_seconds: int = 43200) -> str:
         now = int(time.time())
         payload = {"sub": "operator", "role": "operator", "iat": now, "exp": now + ttl_seconds}
-        return jwt.encode(payload, self.jwt_secret, algorithm="HS256")
+        tok = jwt.encode(payload, self.jwt_secret, algorithm="HS256")
+        return tok.decode("utf-8") if isinstance(tok, bytes) else str(tok)
 
     def verify_token(self, token: Optional[str]) -> bool:
-        if not token:
+        if not token or not isinstance(token, str):
             return False
         try:
-            jwt.decode(token, self.jwt_secret, algorithms=["HS256"])
-            return True
+            payload = jwt.decode(
+                token,
+                self.jwt_secret,
+                algorithms=["HS256"],
+                options={"require": ["exp", "iat", "sub"]},
+            )
+            return payload.get("sub") == "operator" and payload.get("role") == "operator"
         except jwt.PyJWTError:
             return False
 

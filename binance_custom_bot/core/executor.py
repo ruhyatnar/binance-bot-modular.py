@@ -66,14 +66,16 @@ class OrderLifecycleManager:
             timeout_seconds=self.default_timeout,
         )
         self.orders[oid] = tracked
-        system_state.tracked_orders[oid] = tracked
+        system_state.set_tracked_order(oid, tracked)
         system_state.log(f"[ORDER AKTIF] {side} {quantity} {symbol} @ {price} (ID: {oid}, CID: {cid})")
 
-    def mark_order_terminal(self, order_id: int, status: str) -> None:
+    def mark_order_terminal(
+        self, order_id: int, status: str, client_order_id: str = ""
+    ) -> None:
         oid = int(order_id)
-        self.terminal_tracker.mark_terminal(oid, status)
+        self.terminal_tracker.mark_terminal(oid, status, client_order_id=client_order_id)
         self.orders.pop(oid, None)
-        system_state.tracked_orders.pop(oid, None)
+        system_state.remove_tracked_order(oid)
 
     def process_orphan_cleanup(self) -> None:
         now = time.time()

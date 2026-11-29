@@ -1,0 +1,12 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "binance_modular_bot"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["binance-bot:8000"]
+        labels:
+          service: "binance-modular-bot"
+          environment: "production"

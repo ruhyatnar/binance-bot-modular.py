@@ -477,3 +477,27 @@ export interface PythonBundleFileMeta {
   category: string;
   sizeBytes: number;
 }
+
+export interface ReadinessCheckItem {
+  id: string;
+  label: string;
+  status: 'PASS' | 'WARN' | 'FAIL';
+  detail: string;
+}
+
+export interface BackupFileInfo {
+  filename: string;
+  sizeBytes: number;
+  createdAt: number;
+}
+
+export interface ProductionReadinessReport {
+  score: number;
+  verdict: 'READY' | 'CAUTION' | 'BLOCKED';
+  passCount: number;
+  warnCount: number;
+  failCount: number;
+  checks: ReadinessCheckItem[];
+  backups: BackupFileInfo[];
+  checkedAt: number;
+}

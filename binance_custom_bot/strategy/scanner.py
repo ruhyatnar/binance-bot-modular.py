@@ -1,5 +1,6 @@
+import math
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 
 class VolatilityDetector:
@@ -17,23 +18,32 @@ class VolatilityDetector:
         self.history: Dict[str, List[Tuple[float, float]]] = {}
         self.cooldowns: Dict[str, float] = {}
 
-    def register_price_tick(self, symbol: str, price: float) -> bool:
-        now = time.time()
+    def register_price_tick(
+        self,
+        symbol: str,
+        price: float,
+        gain_threshold: Optional[float] = None,
+        now: Optional[float] = None,
+    ) -> bool:
+        if not math.isfinite(price) or price <= 0:
+            return False
+        ts = time.time() if now is None else float(now)
         sym = symbol.upper()
         series = self.history.setdefault(sym, [])
-        series.append((now, price))
-        series = [(t, p) for (t, p) in series if now - t <= self.interval]
+        series.append((ts, float(price)))
+        series = [(t, p) for (t, p) in series if ts - t <= self.interval]
         self.history[sym] = series
 
-        if now < self.cooldowns.get(sym, 0.0):
+        if ts < self.cooldowns.get(sym, 0.0):
             return False
 
         initial_price = series[0][1]
         if initial_price <= 0:
             return False
+        effective_threshold = self.threshold if gain_threshold is None else float(gain_threshold)
         gain = ((price - initial_price) / initial_price) * 100.0
-        if gain >= self.threshold:
-            self.cooldowns[sym] = now + self.cooldown_seconds
-            self.history[sym] = [(now, price)]
+        if gain >= effective_threshold:
+            self.cooldowns[sym] = ts + self.cooldown_seconds
+            self.history[sym] = [(ts, float(price))]
             return True
         return False

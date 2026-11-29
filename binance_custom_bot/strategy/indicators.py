@@ -100,17 +100,20 @@ def compute_indicators_from_candles(candles: List[Dict[str, float]]) -> Dict[str
     avg_vol = (sum(prev_vols) / len(prev_vols)) if prev_vols else vols[-1]
     vol_ratio = (vols[-1] / avg_vol) if avg_vol > 0 else 1.0
 
+    def _round_metric(val: float) -> float:
+        return round(val, 4 if abs(val) >= 0.1 or val == 0.0 else 8)
+
     return {
         "rsi14": round(rsi14, 2),
-        "atr14": round(atr14, 4),
-        "bb_upper": round(bb_mid + 2.0 * std20, 4),
-        "bb_middle": round(bb_mid, 4),
-        "bb_lower": round(bb_mid - 2.0 * std20, 4),
-        "ema9": round(ema9, 4),
-        "ema21": round(ema21, 4),
-        "macd_line": round(macd_line, 4),
-        "macd_signal": round(macd_signal, 4),
-        "macd_histogram": round(macd_hist, 4),
+        "atr14": _round_metric(atr14),
+        "bb_upper": _round_metric(bb_mid + 2.0 * std20),
+        "bb_middle": _round_metric(bb_mid),
+        "bb_lower": _round_metric(bb_mid - 2.0 * std20),
+        "ema9": _round_metric(ema9),
+        "ema21": _round_metric(ema21),
+        "macd_line": _round_metric(macd_line),
+        "macd_signal": _round_metric(macd_signal),
+        "macd_histogram": _round_metric(macd_hist),
         "adx14": round(adx14, 2),
         "volume_spike_ratio": round(vol_ratio, 2),
     }
@@ -199,7 +202,8 @@ def compute_adaptive_order_quote(
     stop_frac = max(0.004, min(0.15, stop_dist / price))
     risk_budget = balance_usdt * (max(0.1, float(risk_per_trade_pct)) / 100.0)
     raw_quote = risk_budget / stop_frac
-    clamped = max(min_quote_usdt, min(max_allowed, raw_quote))
+    effective_floor = min(min_quote_usdt, max_allowed)
+    clamped = min(balance_usdt, max(effective_floor, min(max_allowed, raw_quote)))
     return {
         "quote_usdt": round(clamped, 2),
         "effective_stop_pct": round(stop_frac * 100.0, 2),
@@ -218,6 +222,10 @@ class HistoricalIndicatorEngine:
         self.cache_ttl = cache_ttl
         self._cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
+    @staticmethod
+    def _cache_key(symbol: str, interval: str, limit: int) -> str:
+        return f"{symbol.upper()}:{interval}:{int(limit)}"
+
     def fetch_candles(self, symbol: str, interval: str = "1m", limit: int = 60) -> List[Dict[str, float]]:
         klines = self.client.get_klines(symbol=symbol.upper(), interval=interval, limit=limit)
         return [
@@ -234,20 +242,22 @@ class HistoricalIndicatorEngine:
 
     def get_indicators(self, symbol: str, interval: str = "1m", limit: int = 60) -> Dict[str, float]:
         sym = symbol.upper()
+        key = self._cache_key(sym, interval, limit)
         now = time.time()
-        cached = self._cache.get(sym)
+        cached = self._cache.get(key)
         if cached and (now - cached[0]) < self.cache_ttl:
             return cached[1]["metrics"]
 
         candles = self.fetch_candles(sym, interval=interval, limit=limit)
         metrics = compute_indicators_from_candles(candles)
-        self._cache[sym] = (now, {"metrics": metrics, "candles": candles})
+        self._cache[key] = (now, {"metrics": metrics, "candles": candles})
         return metrics
 
     def get_cached_candles(self, symbol: str, interval: str = "1m", limit: int = 60) -> List[Dict[str, float]]:
         sym = symbol.upper()
-        cached = self._cache.get(sym)
+        key = self._cache_key(sym, interval, limit)
+        cached = self._cache.get(key)
         if cached and (time.time() - cached[0]) < self.cache_ttl:
             return cached[1]["candles"]
         self.get_indicators(sym, interval=interval, limit=limit)
-        return self._cache.get(sym, (0.0, {"candles": []}))[1]["candles"]
+        return self._cache.get(key, (0.0, {"candles": []}))[1]["candles"]

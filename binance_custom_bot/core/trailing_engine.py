@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
@@ -18,6 +19,8 @@ class TrailingPosition:
     def __post_init__(self) -> None:
         if self.initial_quantity <= 0:
             self.initial_quantity = self.quantity
+        if self.highest_price < self.entry_price:
+            self.highest_price = self.entry_price
 
     @property
     def stop_price(self) -> float:
@@ -43,16 +46,21 @@ class DynamicTrailingEngine:
         initial_quantity: Optional[float] = None,
         executed_grid_steps: Optional[List[int]] = None,
         realized_partial_pnl_usdt: float = 0.0,
+        highest_price: Optional[float] = None,
     ) -> TrailingPosition:
+        entry = float(entry_price)
+        restored_high = entry if highest_price is None else max(entry, float(highest_price))
         pos = TrailingPosition(
             symbol=symbol.upper(),
-            entry_price=entry_price,
-            quantity=quantity,
-            highest_price=entry_price,
+            entry_price=entry,
+            quantity=float(quantity),
+            highest_price=restored_high,
             trailing_pct=self.trailing_pct if trailing_pct is None else float(trailing_pct),
-            take_profit_price=take_profit_price,
+            take_profit_price=float(take_profit_price),
             take_profit_order_id=take_profit_order_id,
-            initial_quantity=quantity if initial_quantity is None or initial_quantity <= 0 else float(initial_quantity),
+            initial_quantity=float(quantity)
+            if initial_quantity is None or initial_quantity <= 0
+            else float(initial_quantity),
             executed_grid_steps=list(executed_grid_steps or []),
             realized_partial_pnl_usdt=float(realized_partial_pnl_usdt),
         )
@@ -60,6 +68,8 @@ class DynamicTrailingEngine:
         return pos
 
     def update_price(self, symbol: str, current_price: float, check_single_tp: bool = True) -> Optional[str]:
+        if not math.isfinite(current_price) or current_price <= 0:
+            return None
         pos = self.positions.get(symbol.upper())
         if not pos:
             return None
@@ -72,8 +82,8 @@ class DynamicTrailingEngine:
         return None
 
     def compute_net_pnl(self, pos: TrailingPosition, exit_price: float, sell_quantity: Optional[float] = None) -> float:
-        qty = pos.quantity if sell_quantity is None else min(pos.quantity, float(sell_quantity))
+        qty = pos.quantity if sell_quantity is None else max(0.0, min(pos.quantity, float(sell_quantity)))
         entry_val = pos.entry_price * qty
-        exit_val = exit_price * qty
+        exit_val = float(exit_price) * qty
         fees = (entry_val + exit_val) * (self.fee_rate_pct / 100.0)
         return round(exit_val - entry_val - fees, 4)

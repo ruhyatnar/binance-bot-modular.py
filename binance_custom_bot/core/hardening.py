@@ -27,10 +27,14 @@ TRANSIENT_TOKENS = (
     "CONNECTION RESET",
     "TEMPORARY FAILURE",
     "HTTP 429",
-    "429",
-    "502",
-    "503",
-    "504",
+    "HTTP 500",
+    "HTTP 502",
+    "HTTP 503",
+    "HTTP 504",
+    "TOO MANY REQUESTS",
+    "BAD GATEWAY",
+    "SERVICE UNAVAILABLE",
+    "GATEWAY TIMEOUT",
 )
 
 FATAL_TOKENS = (
@@ -71,7 +75,7 @@ def classify_exchange_error(err: Any, explicit_code: Optional[Any] = None) -> Cl
         code = str(getattr(err, "error_code")).strip()
 
     if not code:
-        m = re.search(r"(?:code[:\s=]*|\[)(-\d{4})(?:\])?", raw_msg, flags=re.IGNORECASE)
+        m = re.search(r'(?:code["\']?[:\s=]*|\[)(-\d{4})(?:\])?', raw_msg, flags=re.IGNORECASE)
         if m:
             code = m.group(1)
         else:
@@ -91,7 +95,7 @@ def classify_exchange_error(err: Any, explicit_code: Optional[Any] = None) -> Cl
         )
 
     if (
-        code in ("429", "502", "503", "504")
+        code in ("429", "500", "502", "503", "504")
         or code in TRANSIENT_BINANCE_CODES
         or any(tok in upper for tok in TRANSIENT_TOKENS)
     ):

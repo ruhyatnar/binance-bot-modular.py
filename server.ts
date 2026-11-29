@@ -29,6 +29,7 @@ async function bootstrap() {
   const db = new AuditDatabase();
   const auth = new OperatorAuthService(db);
   const engine = new TradingEngine(db);
+  engine.setOperatorAuthProvider(() => !auth.requiresFirstRunSetup());
   engine.start();
 
   // --- Auth Endpoints ---
@@ -89,6 +90,22 @@ async function bootstrap() {
   // --- Read-Only Telemetry, Health & Observability Endpoints ---
   app.get('/api/v1/health', (_req, res) => {
     res.json(engine.getHealthReadiness(getWsClientCount()));
+  });
+
+  app.get('/api/v1/ops/readiness', (_req, res) => {
+    res.json(engine.getProductionReadiness(!auth.requiresFirstRunSetup()));
+  });
+
+  app.post('/api/v1/ops/backup', auth.requireOperator, (_req, res) => {
+    try {
+      const backup = engine.createDatabaseBackup(7);
+      res.status(201).json({
+        ...backup,
+        readiness: engine.getProductionReadiness(!auth.requiresFirstRunSetup()),
+      });
+    } catch (err) {
+      sendApiError(res, 500, 'BACKUP_FAILED', (err as Error).message || 'Gagal membuat backup SQLite.');
+    }
   });
 
   app.get('/metrics', (_req, res) => {

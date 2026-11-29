@@ -1,7 +1,12 @@
+import math
 import re
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
+
+
+def _round_target_price(val: float) -> float:
+    return round(val, 6 if abs(val) >= 0.1 else 8)
 
 SYMBOL_REGEX = re.compile(r"^[A-Z0-9]{2,12}USDT$")
 
@@ -68,7 +73,7 @@ class TrailingBuyTracker:
             existing.current_price = float(trigger_price)
             existing.lowest_price = lowest
             existing.rebound_pct = reb
-            existing.rebound_target_price = round(lowest * (1.0 + reb / 100.0), 6)
+            existing.rebound_target_price = _round_target_price(lowest * (1.0 + reb / 100.0))
             return existing.to_dict()
 
         watch = TrailingBuyWatch(
@@ -77,7 +82,7 @@ class TrailingBuyTracker:
             current_price=float(trigger_price),
             lowest_price=float(trigger_price),
             rebound_pct=reb,
-            rebound_target_price=round(float(trigger_price) * (1.0 + reb / 100.0), 6),
+            rebound_target_price=_round_target_price(float(trigger_price) * (1.0 + reb / 100.0)),
             reason=str(reason),
             armed_at=now,
             expires_at=now + timeout,
@@ -91,7 +96,7 @@ class TrailingBuyTracker:
         sym = symbol.strip().upper()
         now = time.time() if now_sec is None else float(now_sec)
         watch = self._watches.get(sym)
-        if not watch or current_price <= 0:
+        if not watch or not math.isfinite(current_price) or current_price <= 0:
             return {"action": "NONE"}
 
         if now >= watch.expires_at:
@@ -101,7 +106,7 @@ class TrailingBuyTracker:
         price = float(current_price)
         if price < watch.lowest_price:
             watch.lowest_price = price
-            watch.rebound_target_price = round(price * (1.0 + watch.rebound_pct / 100.0), 6)
+            watch.rebound_target_price = _round_target_price(price * (1.0 + watch.rebound_pct / 100.0))
         watch.current_price = price
 
         max_chase_pct = max(1.5, watch.rebound_pct * 3.0)
@@ -202,6 +207,20 @@ def evaluate_grid_take_profit(
     share_pct = float(next_step.get("sell_share_pct", 100.0))
     sell_qty = remaining_quantity if is_last_step else min(remaining_quantity, base_qty * (share_pct / 100.0))
 
+    # Ensure partial sell slice itself satisfies Binance MIN_NOTIONAL
+    if not is_last_step and (sell_qty * current_price) < min_notional:
+        if (remaining_quantity * current_price) >= min_notional:
+            sell_qty = min(remaining_quantity, (min_notional * 1.02) / current_price)
+        else:
+            return {
+                "should_sell": False,
+                "step_index": None,
+                "target_gain_pct": target_gain,
+                "sell_quantity": 0.0,
+                "is_final_exit": False,
+                "net_gain_pct": net_gain_pct,
+            }
+
     leftover_qty = max(0.0, remaining_quantity - sell_qty)
     leftover_notional = leftover_qty * current_price
     is_final_exit = is_last_step or leftover_qty <= 0 or leftover_notional < (min_notional * 1.1)
@@ -209,7 +228,7 @@ def evaluate_grid_take_profit(
         sell_qty = remaining_quantity
 
     return {
-        "should_sell": sell_qty > 0,
+        "should_sell": sell_qty > 0 and (sell_qty * current_price) >= min_notional,
         "step_index": int(next_step.get("step_index", 1)),
         "target_gain_pct": target_gain,
         "sell_quantity": sell_qty,
@@ -299,6 +318,7 @@ def validate_grid_sell_steps(steps: Any) -> List[Dict[str, str]]:
 
     total_share = 0.0
     prev_gain = 0.0
+    seen_indices = set()
     for idx, step in enumerate(steps):
         if not isinstance(step, dict):
             issues.append(
@@ -308,14 +328,45 @@ def validate_grid_sell_steps(steps: Any) -> List[Dict[str, str]]:
                 }
             )
             continue
+        raw_step_idx = step.get("step_index", step.get("stepIndex", idx + 1))
+        if isinstance(raw_step_idx, bool):
+            issues.append(
+                {
+                    "field": f"strategy.grid_take_profit.steps[{idx}].step_index",
+                    "message": f"Indeks level #{idx + 1} harus berupa bilangan bulat positif.",
+                }
+            )
+        else:
+            try:
+                step_idx_val = int(raw_step_idx)
+                if step_idx_val <= 0 or step_idx_val in seen_indices:
+                    issues.append(
+                        {
+                            "field": f"strategy.grid_take_profit.steps[{idx}].step_index",
+                            "message": f"Indeks level #{idx + 1} ({step_idx_val}) harus unik dan positif.",
+                        }
+                    )
+                else:
+                    seen_indices.add(step_idx_val)
+            except (TypeError, ValueError):
+                issues.append(
+                    {
+                        "field": f"strategy.grid_take_profit.steps[{idx}].step_index",
+                        "message": f"Indeks level #{idx + 1} harus berupa bilangan bulat positif.",
+                    }
+                )
         raw_gain = step.get("target_gain_pct", step.get("targetGainPct"))
         raw_share = step.get("sell_share_pct", step.get("sellSharePct"))
         try:
-            gain = float(raw_gain)
+            gain = -1.0 if isinstance(raw_gain, bool) else float(raw_gain)
+            if not math.isfinite(gain):
+                gain = -1.0
         except (TypeError, ValueError):
             gain = -1.0
         try:
-            share = float(raw_share)
+            share = -1.0 if isinstance(raw_share, bool) else float(raw_share)
+            if not math.isfinite(share):
+                share = -1.0
         except (TypeError, ValueError):
             share = -1.0
 
@@ -375,12 +426,16 @@ def validate_symbol_override(
     def check_opt(field: str, min_v: float, max_v: float, label: str) -> None:
         if field not in ov:
             return
+        raw_val = ov[field]
+        if isinstance(raw_val, bool):
+            issues.append({"field": field, "message": f"{label} ({sym}) harus berupa angka."})
+            return
         try:
-            val = float(ov[field])
+            val = float(raw_val)
         except (TypeError, ValueError):
             issues.append({"field": field, "message": f"{label} ({sym}) harus berupa angka."})
             return
-        if val < min_v or val > max_v:
+        if not math.isfinite(val) or val < min_v or val > max_v:
             issues.append({"field": field, "message": f"{label} ({sym}) harus antara {min_v} hingga {max_v}."})
         else:
             ov[field] = val
@@ -400,7 +455,15 @@ def validate_symbol_override(
     strat = (global_cfg or {}).get("strategy", global_cfg or {})
     eff_tp = ov.get("take_profit_pct", strat.get("take_profit_pct"))
     eff_sl = ov.get("trailing_stop_pct", strat.get("trailing_stop_pct"))
-    if isinstance(eff_tp, (int, float)) and isinstance(eff_sl, (int, float)) and float(eff_sl) >= float(eff_tp):
+    if (
+        isinstance(eff_tp, (int, float))
+        and not isinstance(eff_tp, bool)
+        and isinstance(eff_sl, (int, float))
+        and not isinstance(eff_sl, bool)
+        and math.isfinite(float(eff_tp))
+        and math.isfinite(float(eff_sl))
+        and float(eff_sl) >= float(eff_tp)
+    ):
         issues.append(
             {
                 "field": "trailing_stop_pct",

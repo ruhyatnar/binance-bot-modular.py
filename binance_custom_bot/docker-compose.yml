@@ -1,0 +1,54 @@
+services:
+  binance-bot:
+    build: .
+    container_name: binance-modular-bot
+    restart: unless-stopped
+    # Bind strictly to loopback; expose remotely only via SSH Tunnel or TLS Reverse Proxy
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      - LOG_FORMAT=json
+      - TZ=UTC
+    volumes:
+      - ./config/config.yaml:/opt/binance_bot/config/config.yaml:ro
+      - ./config/creds.yaml:/opt/binance_bot/config/creds.yaml:ro
+      - bot_data:/opt/binance_bot/data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # Optional observability stack: docker compose --profile monitoring up -d
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: binance-bot-prometheus
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prom_data:/prometheus
+    depends_on:
+      - binance-bot
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: binance-bot-grafana
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+volumes:
+  bot_data:
+  prom_data:
+  grafana_data:

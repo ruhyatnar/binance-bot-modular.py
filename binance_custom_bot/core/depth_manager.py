@@ -30,8 +30,8 @@ class DepthCacheEngine:
         try:
             bids = self.manager.get_bids(symbol.upper(), limit_count=limit)
             asks = self.manager.get_asks(symbol.upper(), limit_count=limit)
-            return bids, asks
-        except DepthCacheOutOfSync:
+            return list(bids or []), list(asks or [])
+        except (DepthCacheOutOfSync, KeyError):
             logger.warning("Depth cache %s out of sync. Sinkronisasi ulang otomatis...", symbol)
             return [], []
 

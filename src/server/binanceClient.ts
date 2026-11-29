@@ -10,6 +10,7 @@ import {
 import {
   ApiWeightGuard,
   ExchangeFilterCache,
+  classifyExchangeError,
   type ApiWeightStatus,
   type ExchangeFilterCacheSnapshot,
 } from '../engine/hardening';
@@ -233,7 +234,12 @@ export class BinanceHybridClient {
           if (msg.status === 200 && msg.result) {
             pending.resolve(msg.result);
           } else {
-            pending.reject(new Error(msg.error?.msg ?? `WS API status ${msg.status}`));
+            const errCode = msg.error?.code ?? msg.status;
+            const err = new Error(
+              `${errCode !== undefined ? `[${errCode}] ` : ''}${msg.error?.msg ?? `WS API status ${msg.status}`}`
+            ) as Error & { code?: number };
+            err.code = errCode;
+            pending.reject(err);
           }
         } catch {
           // Ignore malformed frame
@@ -261,31 +267,6 @@ export class BinanceHybridClient {
       this.reconnectTimer = null;
       this.startWsApi();
     }, delay);
-  }
-
-  private async requestListenKey(): Promise<string> {
-    const res = await fetch(`${this.getRestBaseUrl()}/api/v3/userDataStream`, {
-      method: 'POST',
-      headers: { 'X-MBX-APIKEY': this.apiKey },
-      signal: AbortSignal.timeout(5000),
-    });
-    const data = (await res.json()) as { listenKey?: string; msg?: string };
-    if (!res.ok || !data.listenKey) {
-      throw new Error(data.msg ?? `Gagal membuat listenKey (${res.status})`);
-    }
-    return data.listenKey;
-  }
-
-  private async keepaliveListenKey(listenKey: string): Promise<void> {
-    const url = `${this.getRestBaseUrl()}/api/v3/userDataStream?listenKey=${encodeURIComponent(listenKey)}`;
-    const res = await fetch(url, {
-      method: 'PUT',
-      headers: { 'X-MBX-APIKEY': this.apiKey },
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!res.ok) {
-      throw new Error(`Keepalive listenKey gagal (${res.status})`);
-    }
   }
 
   public startUserDataStream(onEvent: (ev: UserDataStreamEvent) => void): void {
@@ -317,62 +298,118 @@ export class BinanceHybridClient {
     }
   }
 
+  /**
+   * Connects to Binance Spot User Data Stream using the modern WebSocket API v3
+   * `userDataStream.subscribe.signature` (HMAC-SHA256) protocol, replacing the
+   * retired REST `/api/v3/userDataStream` listenKey endpoint (HTTP 410 Gone).
+   */
   private async connectUserDataStream(): Promise<void> {
     if (!this.hasCredentials() || !this.userStreamHandler) return;
     try {
-      const listenKey = await this.requestListenKey();
-      this.userStreamListenKey = listenKey;
-      const ws = new WebSocket(`${this.getWsStreamBaseUrl()}/${listenKey}`, {
+      const ws = new WebSocket(this.getWsApiUrl(), {
         handshakeTimeout: 5000,
       });
       this.userStreamWs = ws;
+      const subscribeId = crypto.randomUUID();
 
       ws.on('open', () => {
-        this.userStreamConnected = true;
-        this.userStreamBackoffMs = 2000;
-        this.onLog(
-          'INFO',
-          'UserStream',
-          `Binance User Data Stream (executionReport) terhubung (${this.testnet ? 'Testnet' : 'Mainnet'}).`
+        const subParams: Record<string, string | number> = {
+          apiKey: this.apiKey,
+          timestamp: Date.now(),
+          recvWindow: 5000,
+        };
+        subParams.signature = this.signParams(subParams);
+        ws.send(
+          JSON.stringify({
+            id: subscribeId,
+            method: 'userDataStream.subscribe.signature',
+            params: subParams,
+          })
         );
         if (this.userStreamKeepaliveTimer) clearInterval(this.userStreamKeepaliveTimer);
-        // Renew listenKey every 25 minutes (Binance expires at 60 minutes)
         this.userStreamKeepaliveTimer = setInterval(() => {
-          if (this.userStreamListenKey) {
-            void this.keepaliveListenKey(this.userStreamListenKey).catch(() => {
-              this.onLog('WARN', 'UserStream', 'Keepalive listenKey gagal, menjadwalkan koneksi ulang.');
-              this.userStreamWs?.close();
-            });
+          if (this.userStreamWs && this.userStreamWs.readyState === WebSocket.OPEN) {
+            try {
+              this.userStreamWs.ping();
+            } catch {
+              // Ignore ping errors; close handler schedules reconnect
+            }
           }
-        }, 25 * 60 * 1000);
+        }, 20_000);
       });
 
       ws.on('message', (raw) => {
         try {
           const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
-          if (msg.e === 'executionReport' && this.userStreamHandler) {
+          // Handle subscription acknowledgement
+          if (msg.id === subscribeId) {
+            if (msg.status === 200) {
+              const result = (msg.result ?? {}) as Record<string, unknown>;
+              this.userStreamListenKey =
+                result.subscriptionId !== undefined ? `sub:${result.subscriptionId}` : 'sub:0';
+              this.userStreamConnected = true;
+              this.userStreamBackoffMs = 2000;
+              this.onLog(
+                'INFO',
+                'UserStream',
+                `Binance User Data Stream WS API v3 (executionReport) terhubung (${this.testnet ? 'Testnet' : 'Mainnet'}).`
+              );
+            } else {
+              const errObj = (msg.error ?? {}) as { code?: number; msg?: string };
+              this.onLog(
+                'WARN',
+                'UserStream',
+                `Subscribe User Data Stream ditolak (${errObj.code ?? msg.status}): ${errObj.msg ?? 'error'}`
+              );
+              ws.close();
+            }
+            return;
+          }
+
+          // Unwrap WS API v3 event envelope: { subscriptionId, event: { e: 'executionReport', ... } }
+          const evObj = (
+            msg.event && typeof msg.event === 'object' ? msg.event : msg
+          ) as Record<string, unknown>;
+
+          if (evObj.e === 'eventStreamTerminated' || evObj.e === 'listenKeyExpired') {
+            this.onLog('WARN', 'UserStream', 'User Data Stream diakhiri server; menyambungkan ulang...');
+            ws.close();
+            return;
+          }
+
+          if (evObj.e === 'executionReport' && this.userStreamHandler) {
+            const lastPrice = parseFloat(String(evObj.L ?? '0'));
+            const orderPrice = parseFloat(String(evObj.p ?? '0'));
+            const execQty = parseFloat(String(evObj.z ?? '0'));
+            const cumQuote = parseFloat(String(evObj.Z ?? '0'));
+            const resolvedPrice =
+              execQty > 0 && cumQuote > 0
+                ? cumQuote / execQty
+                : lastPrice > 0
+                  ? lastPrice
+                  : orderPrice;
             this.userStreamHandler({
               eventType: 'executionReport',
-              symbol: String(msg.s ?? '').toUpperCase(),
-              orderId: Number(msg.i ?? 0),
-              clientOrderId: String(msg.c ?? ''),
-              side: msg.S === 'SELL' ? 'SELL' : 'BUY',
-              orderType: String(msg.o ?? ''),
-              orderStatus: String(msg.X ?? ''),
-              executedQty: parseFloat(String(msg.z ?? '0')),
-              lastFilledPrice: parseFloat(String(msg.L ?? msg.p ?? '0')),
-              cumulativeQuoteQty: parseFloat(String(msg.Z ?? '0')),
-              eventTime: Number(msg.E ?? Date.now()),
+              symbol: String(evObj.s ?? '').toUpperCase(),
+              orderId: Number(evObj.i ?? 0),
+              clientOrderId: String(evObj.c ?? ''),
+              side: evObj.S === 'SELL' ? 'SELL' : 'BUY',
+              orderType: String(evObj.o ?? ''),
+              orderStatus: String(evObj.X ?? ''),
+              executedQty: Number.isFinite(execQty) ? execQty : 0,
+              lastFilledPrice: Number.isFinite(resolvedPrice) ? resolvedPrice : 0,
+              cumulativeQuoteQty: Number.isFinite(cumQuote) ? cumQuote : 0,
+              eventTime: Number(evObj.E ?? Date.now()),
             });
-          } else if (msg.e === 'outboundAccountPosition' && Array.isArray(msg.B) && this.userStreamHandler) {
-            for (const bal of msg.B as Array<{ a?: string; f?: string; l?: string }>) {
+          } else if (evObj.e === 'outboundAccountPosition' && Array.isArray(evObj.B) && this.userStreamHandler) {
+            for (const bal of evObj.B as Array<{ a?: string; f?: string; l?: string }>) {
               if (bal.a === 'USDT') {
                 this.userStreamHandler({
                   eventType: 'outboundAccountPosition',
                   asset: 'USDT',
                   free: parseFloat(String(bal.f ?? '0')),
                   locked: parseFloat(String(bal.l ?? '0')),
-                  eventTime: Number(msg.E ?? Date.now()),
+                  eventTime: Number(evObj.E ?? Date.now()),
                 });
               }
             }
@@ -531,6 +568,10 @@ export class BinanceHybridClient {
       const wsRes = await this.sendWsApiRequest('order.place', params);
       return this.parseFillResponse(wsRes, sym, cid, 'BUY', 'MARKET', referencePrice, 'WS_FAST_PATH');
     } catch (err) {
+      const classified = classifyExchangeError(err);
+      if (classified.severity === 'FATAL' && (err as { code?: number }).code !== undefined) {
+        throw err;
+      }
       this.onLog('WARN', 'Execution', `WS Fast-Path gagal (${(err as Error).message}), beralih ke REST Fallback`);
       const restRes = await this.sendRestRequest('POST', '/api/v3/order', params);
       return this.parseFillResponse(restRes, sym, cid, 'BUY', 'MARKET', referencePrice, 'REST_FALLBACK');
@@ -594,6 +635,10 @@ export class BinanceHybridClient {
         transport: 'WS_FAST_PATH',
       };
     } catch (err) {
+      const classified = classifyExchangeError(err);
+      if (classified.severity === 'FATAL' && (err as { code?: number }).code !== undefined) {
+        throw err;
+      }
       this.onLog('WARN', 'Execution', `Limit Sell WS gagal (${(err as Error).message}), fallback ke REST`);
       const restRes = await this.sendRestRequest('POST', '/api/v3/order', params);
       return {
@@ -650,7 +695,11 @@ export class BinanceHybridClient {
     try {
       const wsRes = await this.sendWsApiRequest('order.place', params);
       return this.parseFillResponse(wsRes, sym, cid, 'SELL', 'MARKET', referencePrice, 'WS_FAST_PATH');
-    } catch {
+    } catch (err) {
+      const classified = classifyExchangeError(err);
+      if (classified.severity === 'FATAL' && (err as { code?: number }).code !== undefined) {
+        throw err;
+      }
       const restRes = await this.sendRestRequest('POST', '/api/v3/order', params);
       return this.parseFillResponse(restRes, sym, cid, 'SELL', 'MARKET', referencePrice, 'REST_FALLBACK');
     }
@@ -672,7 +721,11 @@ export class BinanceHybridClient {
     try {
       await this.sendWsApiRequest('order.cancel', params);
       return { orderId, transport: 'WS_FAST_PATH' };
-    } catch {
+    } catch (err) {
+      const classified = classifyExchangeError(err);
+      if (classified.severity === 'FATAL' && (err as { code?: number }).code !== undefined) {
+        throw err;
+      }
       await this.sendRestRequest('DELETE', '/api/v3/order', params);
       return { orderId, transport: 'REST_FALLBACK' };
     }

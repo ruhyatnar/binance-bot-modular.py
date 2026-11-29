@@ -50,23 +50,29 @@ def run_backtest(
     for i in range(warmup, len(ordered)):
         window = ordered[max(0, i - 60) : i + 1]
         bar = ordered[i]
-        bar_ts = float(bar["time"])
+        raw_bar_ts = float(bar["time"])
+        bar_ts = raw_bar_ts / 1000.0 if raw_bar_ts > 1e12 else raw_bar_ts
 
         if open_pos is not None:
-            open_pos["highest_price"] = max(open_pos["highest_price"], float(bar["high"]))
-            trail_stop = open_pos["highest_price"] * (1.0 - trailing_stop_pct / 100.0)
+            prior_trail_stop = open_pos["highest_price"] * (1.0 - trailing_stop_pct / 100.0)
             exit_reason = None
             raw_exit = float(bar["close"])
 
-            if float(bar["low"]) <= trail_stop:
+            if float(bar["low"]) <= prior_trail_stop:
                 exit_reason = "TRAILING_STOP"
-                raw_exit = min(float(bar["open"]), trail_stop) * (1.0 - slippage_frac)
+                raw_exit = min(float(bar["open"]), prior_trail_stop) * (1.0 - slippage_frac)
             elif float(bar["high"]) >= open_pos["take_profit_price"]:
                 exit_reason = "TAKE_PROFIT"
                 raw_exit = open_pos["take_profit_price"] * (1.0 - slippage_frac * 0.25)
-            elif i == len(ordered) - 1:
-                exit_reason = "END_OF_DATA"
-                raw_exit = float(bar["close"]) * (1.0 - slippage_frac)
+            else:
+                open_pos["highest_price"] = max(open_pos["highest_price"], float(bar["high"]))
+                updated_trail_stop = open_pos["highest_price"] * (1.0 - trailing_stop_pct / 100.0)
+                if float(bar["close"]) <= updated_trail_stop:
+                    exit_reason = "TRAILING_STOP"
+                    raw_exit = updated_trail_stop * (1.0 - slippage_frac)
+                elif i == len(ordered) - 1:
+                    exit_reason = "END_OF_DATA"
+                    raw_exit = float(bar["close"]) * (1.0 - slippage_frac)
 
             if exit_reason:
                 gross_exit = raw_exit * open_pos["quantity"]
@@ -103,7 +109,7 @@ def run_backtest(
                         "side": "SELL",
                         "price": rec["exit_price"],
                         "quantity": rec["quantity"],
-                        "fee_usdt": rec["fee_usdt"],
+                        "fee_usdt": round(exit_fee, 4),
                         "pnl_usdt": rec["pnl_usdt"],
                         "status": exit_reason,
                         "transport": "BACKTEST",

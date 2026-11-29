@@ -63,6 +63,14 @@ class SharedSystemState:
             if len(pts) > max_points:
                 del pts[:-max_points]
 
+    def set_tracked_order(self, order_id: int, order: Any) -> None:
+        with self.lock:
+            self.tracked_orders[int(order_id)] = order
+
+    def remove_tracked_order(self, order_id: int) -> None:
+        with self.lock:
+            self.tracked_orders.pop(int(order_id), None)
+
     def get_snapshot(self) -> Dict[str, Any]:
         with self.lock:
             return {
@@ -88,10 +96,10 @@ class SharedSystemState:
                         "quantity": v.quantity,
                         "age_sec": round(time.time() - v.created_at, 1),
                     }
-                    for k, v in self.tracked_orders.items()
+                    for k, v in list(self.tracked_orders.items())
                 },
-                "active_positions": dict(self.active_positions),
-                "active_depth": self.active_depth,
+                "active_positions": {k: dict(v) if isinstance(v, dict) else v for k, v in self.active_positions.items()},
+                "active_depth": dict(self.active_depth) if isinstance(self.active_depth, dict) else self.active_depth,
                 "sparklines": {k: list(v) for k, v in self.sparklines.items()},
                 "protections": dict(self.protections),
                 "analytics": dict(self.analytics),

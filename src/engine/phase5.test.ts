@@ -217,3 +217,38 @@ test('validateGridSellSteps, validateSymbolOverride, and validateBotConfig rejec
   assert.ok(cfgIssues.some((i) => i.field === 'trailingBuyTimeoutSec'));
   assert.ok(cfgIssues.some((i) => i.field === 'trailingStopPct'));
 });
+
+test('formatPrometheusMetrics exports Phase 5 trailing buy watch and symbol override counts', async () => {
+  const { formatPrometheusMetrics } = await import('./metrics');
+  const mockSnap = {
+    isRunning: true,
+    circuitBreakerTripped: false,
+    executionMode: 'PAPER',
+    wsApiConnected: false,
+    userDataStreamConnected: false,
+    balanceUsdt: 10000,
+    dailyPnlUsdt: 0,
+    dailyDrawdownPct: 0,
+    inFlightNotionalUsdt: 0,
+    config: {
+      ...baseConfig,
+      symbolOverrides: { SOLUSDT: { quoteOrderUsdt: 250 }, ETHUSDT: { takeProfitPct: 5 } },
+    },
+    protections: { enabled: true, locks: [], guards: [] },
+    hardening: {
+      apiWeight: { usedWeight1m: 0, maxWeight1m: 6000, limitPct: 80, utilizationPct: 0, throttled: false, lastUpdated: 0 },
+      exchangeFilters: { cachedSymbolsCount: 5, source: 'DEFAULT_FALLBACK', lastRefreshedAt: null, ttlSec: 3600, activeFilters: [] },
+      concurrency: { queuedSymbolsCount: 0, postConfirmCooldownSec: 5, activeConfirmCooldowns: [] },
+      errorStats: { transientCount: 0, fatalCount: 0, lastErrorCode: null, lastErrorMessage: null, lastErrorSeverity: null, lastErrorAt: null },
+    },
+    analytics: { closedTrades: 0, winRatePct: 0, profitFactor: null },
+    activePositions: [],
+    trailingBuyWatches: [
+      { symbol: 'SOLUSDT', triggerPrice: 150, currentPrice: 149, lowestPrice: 149, reboundPct: 0.4, reboundTargetPrice: 149.596, reason: 'Signal', armedAt: 1000, expiresAt: 121000 },
+    ],
+    trackedOrders: [],
+  } as unknown as Parameters<typeof formatPrometheusMetrics>[0];
+  const text = formatPrometheusMetrics(mockSnap, 60, 1);
+  assert.ok(text.includes('binance_bot_trailing_buy_watches 1'));
+  assert.ok(text.includes('binance_bot_symbol_overrides_count 2'));
+});

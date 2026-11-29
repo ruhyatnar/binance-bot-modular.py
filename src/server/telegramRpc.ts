@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { TelegramMessage, TelegramStatus } from '../types/trading';
+import { AlertThrottler } from '../engine/opsReadiness';
 
 export interface TelegramRpcHandlers {
   getStatusSummary: () => string;
@@ -10,6 +11,8 @@ export interface TelegramRpcHandlers {
   getPerformanceSummary: () => string;
   getStrategySummary: () => string;
   getHealthSummary: () => string;
+  getReadinessSummary: () => string;
+  getWatchesSummary: () => string;
   runReconciliation: () => Promise<string>;
   lockPairCommand: (symbol: string, minutes: number, reason: string) => string;
   unlockPairCommand: (idOrSymbol: string) => string;
@@ -32,6 +35,7 @@ export class TelegramRpcService {
   private pollingActive = false;
   private lastUpdateId = 0;
   private pollTimer: NodeJS.Timeout | null = null;
+  private readonly alertThrottler = new AlertThrottler(30);
   private onUpdate: () => void;
 
   constructor(handlers: TelegramRpcHandlers, onUpdate: () => void) {
@@ -114,7 +118,14 @@ export class TelegramRpcService {
     }
   }
 
-  public async sendAlert(text: string): Promise<void> {
+  public async sendAlert(
+    text: string,
+    options?: { dedupeKey?: string; force?: boolean }
+  ): Promise<boolean> {
+    const key = options?.dedupeKey ?? text.slice(0, 64);
+    if (!this.alertThrottler.shouldSend(key, { force: options?.force })) {
+      return false;
+    }
     this.pushMessage({
       direction: 'OUTGOING',
       text,
@@ -123,6 +134,7 @@ export class TelegramRpcService {
     if (this.isConfigured()) {
       await this.dispatchTelegramApi(text);
     }
+    return true;
   }
 
   public async executeCommand(
@@ -206,6 +218,12 @@ export class TelegramRpcService {
       case '/health':
         reply = this.handlers.getHealthSummary();
         break;
+      case '/readiness':
+        reply = this.handlers.getReadinessSummary();
+        break;
+      case '/watches':
+        reply = this.handlers.getWatchesSummary();
+        break;
       case '/panic':
         reply = await this.handlers.panicExitAll();
         break;
@@ -215,6 +233,8 @@ export class TelegramRpcService {
           'Daftar Perintah Telegram RPC:',
           '/status — Status engine, mode eksekusi & posisi aktif',
           '/health — Kesiapan sistem, User Data Stream, sizing & uptime',
+          '/readiness — Audit Pre-Flight produksi (8 cek) & status backup SQLite',
+          '/watches — Daftar pantauan Trailing Buy yang sedang aktif (armed)',
           '/balance — Saldo USDT & nilai posisi berjalan',
           '/profit — Realized Daily PnL & total fee transaksi',
           '/performance — Ringkasan Win Rate, Profit Factor & PnL per pair',

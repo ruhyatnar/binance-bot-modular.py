@@ -1,9 +1,12 @@
 import asyncio
+import math
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from core.execution_strategies import SYMBOL_REGEX
 from core.state import system_state
 from server.auth import (
     WS_CONSOLE_SUBPROTOCOL,
@@ -12,10 +15,17 @@ from server.auth import (
     require_operator,
 )
 
+BASE_DIR = Path(__file__).resolve().parents[1]
+WEBUI_DIR = BASE_DIR / "webui"
+VALID_BACKTEST_INTERVALS = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "1d"}
+VALID_PRESETS = {"VOLATILITY_BREAKOUT", "EMA_MACD_TREND", "BB_MEAN_REVERSION"}
+
 app = FastAPI(title="Binance Modular Bot Gateway (Bare-Metal v3)", version="3.3.0")
-app.mount("/ui", StaticFiles(directory="webui", html=True), name="webui")
+if WEBUI_DIR.is_dir():
+    app.mount("/ui", StaticFiles(directory=str(WEBUI_DIR), html=True), name="webui")
 
 panic_exit_callback: Optional[Callable[[], Awaitable[str]]] = None
+toggle_control_callback: Optional[Callable[[], Dict[str, Any]]] = None
 lock_pair_callback: Optional[Callable[[str, float, str], Dict[str, Any]]] = None
 unlock_pair_callback: Optional[Callable[[str], bool]] = None
 get_protections_callback: Optional[Callable[[], Dict[str, Any]]] = None
@@ -31,6 +41,9 @@ refresh_filters_callback: Optional[Callable[[], Dict[str, Any]]] = None
 upsert_symbol_override_callback: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None
 delete_symbol_override_callback: Optional[Callable[[str], bool]] = None
 cancel_trailing_buy_callback: Optional[Callable[[str], bool]] = None
+readiness_callback: Optional[Callable[[], Dict[str, Any]]] = None
+create_backup_callback: Optional[Callable[[], Dict[str, Any]]] = None
+ws_broadcast_interval_sec: float = 0.3
 _connected_ws_clients: int = 0
 
 
@@ -93,6 +106,43 @@ class SymbolOverridePayload(BaseModel):
     gridTakeProfitEnabled: Optional[bool] = None
 
 
+def _validate_backtest_payload(payload: BacktestPayload, check_preset: bool = True) -> Optional[str]:
+    sym = payload.symbol.strip().upper()
+    if not SYMBOL_REGEX.match(sym):
+        return f"Simbol backtest '{payload.symbol}' tidak valid (harus pasangan USDT)."
+    if payload.interval not in VALID_BACKTEST_INTERVALS:
+        return f"Interval '{payload.interval}' tidak didukung."
+    if payload.limit < 40 or payload.limit > 500:
+        return "Jumlah candle (limit) harus antara 40 hingga 500."
+    if check_preset and payload.preset.strip().upper() not in VALID_PRESETS:
+        return "Preset strategi backtest tidak valid."
+    numeric_fields = (
+        payload.initialCapitalUsdt,
+        payload.quoteOrderUsdt,
+        payload.takeProfitPct,
+        payload.trailingStopPct,
+        payload.gainThresholdPct,
+        payload.maxRsiEntry,
+        payload.feeRatePct,
+        payload.slippageBps,
+    )
+    if not all(math.isfinite(v) for v in numeric_fields):
+        return "Seluruh parameter numerik backtest harus berupa angka valid."
+    if payload.initialCapitalUsdt < 10.0:
+        return "Modal awal backtest minimal 10 USDT."
+    if payload.quoteOrderUsdt < 10.0:
+        return "Alokasi per order backtest minimal 10 USDT."
+    if payload.takeProfitPct <= 0 or payload.takeProfitPct > 100:
+        return "Take-Profit (%) harus antara 0.1% hingga 100%."
+    if payload.trailingStopPct <= 0 or payload.trailingStopPct >= payload.takeProfitPct:
+        return "Trailing Stop-Loss (%) harus lebih kecil dari Take-Profit (%)."
+    if payload.feeRatePct < 0 or payload.feeRatePct > 5:
+        return "Fee (%) harus antara 0% hingga 5%."
+    if payload.slippageBps < 0 or payload.slippageBps > 500:
+        return "Slippage (bps) harus antara 0 hingga 500."
+    return None
+
+
 @app.get("/api/v1/health")
 async def api_health():
     if health_callback is not None:
@@ -111,6 +161,29 @@ async def api_health():
 async def api_metrics():
     body = metrics_callback(_connected_ws_clients) if metrics_callback is not None else "binance_bot_up 1\n"
     return PlainTextResponse(content=body, media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
+@app.get("/api/v1/ops/readiness")
+async def api_ops_readiness(_: None = Depends(require_operator)):
+    if readiness_callback is None:
+        return api_error_response(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "ENGINE_NOT_READY", "Audit kesiapan produksi belum siap."
+        )
+    return await asyncio.to_thread(readiness_callback)
+
+
+@app.post("/api/v1/ops/backup")
+async def api_ops_backup(_: None = Depends(require_operator)):
+    if create_backup_callback is None:
+        return api_error_response(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "ENGINE_NOT_READY", "Engine backup SQLite belum siap."
+        )
+    try:
+        return await asyncio.to_thread(create_backup_callback)
+    except Exception as err:
+        return api_error_response(
+            status.HTTP_500_INTERNAL_SERVER_ERROR, "BACKUP_FAILED", f"Gagal membuat backup SQLite: {err}"
+        )
 
 
 @app.post("/api/v1/auth/login")
@@ -161,13 +234,13 @@ async def api_get_status(_: None = Depends(require_operator)):
 @app.get("/api/v1/analytics")
 async def api_get_analytics(_: None = Depends(require_operator)):
     if get_analytics_callback is not None:
-        return get_analytics_callback()
+        return await asyncio.to_thread(get_analytics_callback)
     return system_state.analytics
 
 
 @app.get("/api/v1/trades/export.csv")
 async def api_export_trades_csv(_: None = Depends(require_operator)):
-    csv_text = export_csv_callback() if export_csv_callback is not None else ""
+    csv_text = await asyncio.to_thread(export_csv_callback) if export_csv_callback is not None else ""
     return PlainTextResponse(
         content=csv_text,
         media_type="text/csv",
@@ -177,38 +250,42 @@ async def api_export_trades_csv(_: None = Depends(require_operator)):
 
 @app.post("/api/v1/backtest")
 async def api_run_backtest(payload: BacktestPayload, _: None = Depends(require_operator)):
-    if payload.trailingStopPct <= 0 or payload.trailingStopPct >= payload.takeProfitPct:
-        return api_error_response(
-            status.HTTP_400_BAD_REQUEST,
-            "VALIDATION_ERROR",
-            "Trailing Stop-Loss (%) harus lebih kecil dari Take-Profit (%).",
-        )
+    err_msg = _validate_backtest_payload(payload, check_preset=True)
+    if err_msg:
+        return api_error_response(status.HTTP_400_BAD_REQUEST, "VALIDATION_ERROR", err_msg)
     if backtest_callback is None:
         return api_error_response(
             status.HTTP_503_SERVICE_UNAVAILABLE, "ENGINE_NOT_READY", "Backtester belum siap."
         )
-    return backtest_callback(payload.model_dump())
+    try:
+        return await asyncio.to_thread(backtest_callback, payload.model_dump())
+    except Exception as err:
+        return api_error_response(
+            status.HTTP_502_BAD_GATEWAY, "BACKTEST_FAILED", f"Gagal menjalankan backtest: {err}"
+        )
 
 
 @app.post("/api/v1/backtest/compare")
 async def api_compare_backtest(payload: BacktestPayload, _: None = Depends(require_operator)):
-    if payload.trailingStopPct <= 0 or payload.trailingStopPct >= payload.takeProfitPct:
-        return api_error_response(
-            status.HTTP_400_BAD_REQUEST,
-            "VALIDATION_ERROR",
-            "Trailing Stop-Loss (%) harus lebih kecil dari Take-Profit (%).",
-        )
+    err_msg = _validate_backtest_payload(payload, check_preset=False)
+    if err_msg:
+        return api_error_response(status.HTTP_400_BAD_REQUEST, "VALIDATION_ERROR", err_msg)
     if backtest_compare_callback is None:
         return api_error_response(
             status.HTTP_503_SERVICE_UNAVAILABLE, "ENGINE_NOT_READY", "Backtester belum siap."
         )
-    return backtest_compare_callback(payload.model_dump())
+    try:
+        return await asyncio.to_thread(backtest_compare_callback, payload.model_dump())
+    except Exception as err:
+        return api_error_response(
+            status.HTTP_502_BAD_GATEWAY, "BACKTEST_FAILED", f"Gagal membandingkan preset backtest: {err}"
+        )
 
 
 @app.post("/api/v1/strategy/preset")
 async def api_set_strategy_preset(payload: StrategyModePayload, _: None = Depends(require_operator)):
     preset = payload.preset.strip().upper()
-    if preset not in ("VOLATILITY_BREAKOUT", "EMA_MACD_TREND", "BB_MEAN_REVERSION"):
+    if preset not in VALID_PRESETS:
         return api_error_response(
             status.HTTP_400_BAD_REQUEST, "VALIDATION_ERROR", "Preset strategi tidak valid."
         )
@@ -231,7 +308,7 @@ async def api_reconcile(_: None = Depends(require_operator)):
         return api_error_response(
             status.HTTP_503_SERVICE_UNAVAILABLE, "ENGINE_NOT_READY", "Reconciler belum siap."
         )
-    return {"report": reconcile_callback("Operator")}
+    return {"report": await asyncio.to_thread(reconcile_callback, "Operator")}
 
 
 @app.post("/api/v1/exchange/filters/refresh")
@@ -240,7 +317,7 @@ async def api_refresh_exchange_filters(_: None = Depends(require_operator)):
         return api_error_response(
             status.HTTP_503_SERVICE_UNAVAILABLE, "ENGINE_NOT_READY", "Filter cache belum siap."
         )
-    return refresh_filters_callback()
+    return await asyncio.to_thread(refresh_filters_callback)
 
 
 @app.put("/api/v1/config/symbol-override/{symbol}")
@@ -308,7 +385,7 @@ async def api_lock_pair(payload: PairLockPayload, _: None = Depends(require_oper
             "Simbol pair wajib diisi (mis. BTCUSDT atau *).",
             {"issues": [{"field": "symbol", "message": "Simbol pair wajib diisi."}]},
         )
-    if payload.durationMinutes < 1 or payload.durationMinutes > 1440:
+    if not math.isfinite(payload.durationMinutes) or payload.durationMinutes < 1 or payload.durationMinutes > 1440:
         return api_error_response(
             status.HTTP_400_BAD_REQUEST,
             "VALIDATION_ERROR",
@@ -343,7 +420,11 @@ async def api_unlock_pair(lock_id: str, _: None = Depends(require_operator)):
 
 @app.post("/api/v1/control/toggle")
 async def api_toggle_control(_: None = Depends(require_operator)):
+    if toggle_control_callback is not None:
+        return toggle_control_callback()
     system_state.is_running = not system_state.is_running
+    if system_state.is_running:
+        system_state.circuit_breaker_tripped = False
     label = "BERJALAN" if system_state.is_running else "DIJEDA"
     system_state.log(f"[KONTROL] Status engine dialihkan oleh operator: {label}")
     return {"is_running": system_state.is_running}
@@ -380,10 +461,17 @@ async def websocket_stream_endpoint(websocket: WebSocket):
                     timeout=1.5,
                 )
             except asyncio.TimeoutError:
-                # Client backpressure detected: ask client to resync via HTTP /api/v1/status
-                await websocket.send_json({"type": "resync_required", "reason": "client_lagged"})
-            await asyncio.sleep(0.3)
-    except WebSocketDisconnect:
+                # Client backpressure detected: send bounded resync notice, or disconnect unresponsive peer
+                try:
+                    await asyncio.wait_for(
+                        websocket.send_json({"type": "resync_required", "reason": "client_lagged"}),
+                        timeout=1.0,
+                    )
+                except asyncio.TimeoutError:
+                    await websocket.close(code=1008)
+                    break
+            await asyncio.sleep(max(0.1, float(ws_broadcast_interval_sec)))
+    except (WebSocketDisconnect, RuntimeError, OSError):
         pass
     finally:
         _connected_ws_clients = max(0, _connected_ws_clients - 1)

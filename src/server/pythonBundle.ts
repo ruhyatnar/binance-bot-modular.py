@@ -11,7 +11,9 @@ function categorizeFile(relPath: string): string {
   if (relPath.startsWith('strategy/')) return 'Strategi';
   if (relPath.startsWith('server/')) return 'FastAPI & Telegram RPC';
   if (relPath.startsWith('webui/')) return 'WebUI SPA';
-  if (relPath.startsWith('deploy/')) return 'Bare-Metal Systemd';
+  if (relPath.startsWith('deploy/') || relPath === 'Dockerfile' || relPath === 'docker-compose.yml') {
+    return 'Docker & Bare-Metal Deploy';
+  }
   return 'Root Bootstrap';
 }
 

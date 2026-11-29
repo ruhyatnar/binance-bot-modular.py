@@ -87,6 +87,7 @@ async function loginOperator() {
   input.value = '';
   showNotice('Sesi operator aktif (JWT tersimpan di memori browser).');
   await fetchStatusSnapshot();
+  void fetchReadiness();
   connectWebSocket();
 }
 
@@ -707,10 +708,9 @@ function renderPhase5(snap) {
         tdRsi.className = 'num';
         tdRsi.textContent = ov.max_rsi_entry != null ? String(ov.max_rsi_entry) : 'Global';
         const tdFlags = document.createElement('td');
-        const tags = [];
-        if (ov.trailing_buy_enabled === true) tags.push('TrailingBuy');
-        if (ov.grid_take_profit_enabled === true) tags.push('GridTP');
-        tdFlags.textContent = tags.length > 0 ? tags.join(' + ') : 'Global';
+        const tbLabel = ov.trailing_buy_enabled === undefined ? 'Global' : ov.trailing_buy_enabled ? 'ON' : 'OFF';
+        const gridLabel = ov.grid_take_profit_enabled === undefined ? 'Global' : ov.grid_take_profit_enabled ? 'ON' : 'OFF';
+        tdFlags.textContent = `TB: ${tbLabel} · Grid TP: ${gridLabel}`;
         const tdAct = document.createElement('td');
         tdAct.className = 'num';
         const delBtn = document.createElement('button');
@@ -738,12 +738,14 @@ async function saveSymbolOverride() {
   const tpVal = document.getElementById('ov-tp').value;
   const slVal = document.getElementById('ov-sl').value;
   const rsiVal = document.getElementById('ov-rsi').value;
+  const tbMode = document.getElementById('ov-tb').value;
+  const gridMode = document.getElementById('ov-grid').value;
   if (quoteVal !== '') payload.quoteOrderUsdt = Number(quoteVal);
   if (tpVal !== '') payload.takeProfitPct = Number(tpVal);
   if (slVal !== '') payload.trailingStopPct = Number(slVal);
   if (rsiVal !== '') payload.maxRsiEntry = Number(rsiVal);
-  if (document.getElementById('ov-tb').checked) payload.trailingBuyEnabled = true;
-  if (document.getElementById('ov-grid').checked) payload.gridTakeProfitEnabled = true;
+  if (tbMode !== 'INHERIT') payload.trailingBuyEnabled = tbMode === 'ON';
+  if (gridMode !== 'INHERIT') payload.gridTakeProfitEnabled = gridMode === 'ON';
 
   const res = await fetch(`/api/v1/config/symbol-override/${encodeURIComponent(symbol)}`, {
     method: 'PUT',
@@ -786,5 +788,115 @@ async function cancelTrailingBuy(symbol) {
   if (res.ok) {
     showNotice(`Watch Trailing Buy ${symbol} dibatalkan.`);
     await fetchStatusSnapshot();
+  }
+}
+
+function renderReadiness(report) {
+  if (!report) return;
+  const badge = document.getElementById('ops-verdict-badge');
+  if (badge) {
+    const verdict = String(report.verdict || 'CAUTION');
+    badge.textContent = `${verdict} · Skor ${Number(report.score || 0)}/100 (${report.pass_count || 0} PASS, ${report.warn_count || 0} WARN, ${report.fail_count || 0} FAIL)`;
+    badge.className = `mono ${verdict === 'READY' ? 'pos' : verdict === 'BLOCKED' ? 'neg' : 'warn'}`;
+  }
+
+  const checksGrid = document.getElementById('ops-checks-grid');
+  if (checksGrid) {
+    checksGrid.textContent = '';
+    const checks = Array.isArray(report.checks) ? report.checks : [];
+    for (const c of checks) {
+      const card = document.createElement('div');
+      card.className = 'kpi';
+      const head = document.createElement('div');
+      head.className = 'kpi-head';
+      const lbl = document.createElement('span');
+      lbl.className = 'kpi-label';
+      lbl.textContent = String(c.label || '');
+      const st = document.createElement('span');
+      st.style.fontSize = '11px';
+      st.className = c.status === 'PASS' ? 'pos' : c.status === 'FAIL' ? 'neg' : 'warn';
+      st.textContent = String(c.status || 'WARN');
+      head.appendChild(lbl);
+      head.appendChild(st);
+      const det = document.createElement('div');
+      det.className = 'kpi-sub';
+      det.textContent = String(c.detail || '');
+      card.appendChild(head);
+      card.appendChild(det);
+      checksGrid.appendChild(card);
+    }
+  }
+
+  const tbody = document.getElementById('ops-backups-body');
+  if (tbody) {
+    tbody.textContent = '';
+    const backups = Array.isArray(report.backups) ? report.backups : [];
+    if (backups.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 3;
+      td.className = 'meta';
+      td.textContent = 'Belum ada snapshot backup SQLite. Klik "Buat Backup SQLite" untuk membuat arsip pertama.';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    } else {
+      for (const b of backups) {
+        const tr = document.createElement('tr');
+        const tdName = document.createElement('td');
+        tdName.textContent = String(b.filename || '');
+        const tdSize = document.createElement('td');
+        tdSize.className = 'num';
+        tdSize.textContent = `${Math.max(1, Math.round(Number(b.size_bytes || 0) / 1024))} KB`;
+        const tdTime = document.createElement('td');
+        tdTime.className = 'num';
+        tdTime.textContent = b.created_at
+          ? new Date(Number(b.created_at) * 1000).toLocaleString('id-ID')
+          : '-';
+        tr.appendChild(tdName);
+        tr.appendChild(tdSize);
+        tr.appendChild(tdTime);
+        tbody.appendChild(tr);
+      }
+    }
+  }
+}
+
+async function fetchReadiness() {
+  if (!jwtToken) return;
+  const res = await fetch('/api/v1/ops/readiness', { headers: authHeaders() });
+  if (res.ok) {
+    renderReadiness(await res.json());
+  }
+}
+
+async function createSqliteBackup() {
+  if (!jwtToken) return showNotice('Masuk sebagai operator terlebih dahulu.', true);
+  const btn = document.getElementById('btn-create-backup');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Membuat Backup...';
+  }
+  try {
+    const res = await fetch('/api/v1/ops/backup', {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    if (!res.ok) {
+      showNotice('Gagal membuat snapshot backup SQLite.', true);
+      return;
+    }
+    const data = await res.json();
+    const fname = data?.created?.filename || 'bot_audit.db';
+    showNotice(`Snapshot SQLite WAL dibuat: ${fname}`);
+    if (data?.readiness) {
+      renderReadiness(data.readiness);
+    } else {
+      await fetchReadiness();
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Buat Backup SQLite';
+    }
   }
 }

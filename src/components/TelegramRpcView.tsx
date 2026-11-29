@@ -12,6 +12,8 @@ interface TelegramRpcViewProps {
 const QUICK_COMMANDS = [
   '/status',
   '/health',
+  '/readiness',
+  '/watches',
   '/balance',
   '/profit',
   '/performance',
@@ -152,9 +154,9 @@ export function TelegramRpcView({
             </p>
           </div>
           <div className="py-2 border-t border-[#1E2634]">
-            <p className="font-medium text-[#E6EDF3]">Notifikasi Otomatis Aktif</p>
+            <p className="font-medium text-[#E6EDF3]">Notifikasi Otomatis &amp; Anti-Spam</p>
             <p className="text-[#8B949E] mt-0.5">
-              Setiap sinyal entry, take-profit, trailing stop-loss, dan panic exit otomatis dikirim ke Telegram Anda.
+              Alert kritis (entry, exit, grid TP, panic exit) langsung dikirim tanpa tunda, sedangkan error berulang diredam otomatis (jeda 30 detik) untuk mencegah spam.
             </p>
           </div>
         </div>

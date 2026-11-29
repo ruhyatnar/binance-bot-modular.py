@@ -1,11 +1,19 @@
+import fs from 'node:fs';
 import Database from 'better-sqlite3';
 import path from 'node:path';
-import type { ActivePosition, BotConfig, PairLock, TradeAuditRecord } from '../types/trading';
+import type { ActivePosition, BackupFileInfo, BotConfig, PairLock, TradeAuditRecord } from '../types/trading';
+import { formatBackupFilename, selectBackupsToPrune } from '../engine/opsReadiness';
+
+const SAFE_BACKUP_FILENAME_RE = /^bot_audit_\d{8}_\d{6}(?:_\d+)?\.db$/;
 
 export class AuditDatabase {
   private db: Database.Database;
+  private readonly dbPath: string;
+  private readonly backupDir: string;
 
   constructor(dbPath = path.resolve(process.cwd(), 'bot_audit.db')) {
+    this.dbPath = dbPath;
+    this.backupDir = dbPath === ':memory:' ? '' : path.resolve(path.dirname(dbPath), 'backups');
     this.db = new Database(dbPath);
     this.db.pragma('journal_mode = WAL');
     this.initSchema();
@@ -226,5 +234,102 @@ export class AuditDatabase {
 
   public savePairLocks(locks: PairLock[]): void {
     this.setMeta('pair_locks', JSON.stringify(locks));
+  }
+
+  public isHealthy(): boolean {
+    try {
+      const row = this.db.prepare('SELECT 1 as ok').get() as { ok: number } | undefined;
+      return row?.ok === 1;
+    } catch {
+      return false;
+    }
+  }
+
+  public listBackups(overrideDir?: string): BackupFileInfo[] {
+    const dir = overrideDir ? path.resolve(overrideDir) : this.backupDir;
+    if (!dir || !fs.existsSync(dir)) return [];
+    try {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      const results: BackupFileInfo[] = [];
+      for (const entry of entries) {
+        if (!entry.isFile() || !SAFE_BACKUP_FILENAME_RE.test(entry.name)) continue;
+        const full = path.resolve(dir, entry.name);
+        if (!full.startsWith(dir + path.sep)) continue;
+        const stat = fs.statSync(full);
+        results.push({
+          filename: entry.name,
+          sizeBytes: stat.size,
+          createdAt: Math.round(stat.mtimeMs),
+        });
+      }
+      results.sort((a, b) => b.createdAt - a.createdAt || b.filename.localeCompare(a.filename));
+      return results;
+    } catch {
+      return [];
+    }
+  }
+
+  public createBackup(
+    maxKeep = 7,
+    overrideDir?: string
+  ): { created: BackupFileInfo; pruned: string[]; backups: BackupFileInfo[] } {
+    const dir = overrideDir ? path.resolve(overrideDir) : this.backupDir;
+    if (!dir) {
+      throw new Error('Direktori backup tidak tersedia untuk database in-memory.');
+    }
+    fs.mkdirSync(dir, { recursive: true });
+
+    const baseName = formatBackupFilename(Date.now());
+    let filename = baseName;
+    let suffix = 1;
+    while (fs.existsSync(path.join(dir, filename))) {
+      filename = baseName.replace(/\.db$/, `_${suffix}.db`);
+      suffix += 1;
+    }
+
+    if (!SAFE_BACKUP_FILENAME_RE.test(filename)) {
+      throw new Error('Nama file backup tidak memenuhi pola keamanan.');
+    }
+
+    const targetPath = path.resolve(dir, filename);
+    if (!targetPath.startsWith(dir + path.sep)) {
+      throw new Error('Jalur target backup berada di luar direktori yang diizinkan.');
+    }
+
+    // Atomic WAL-safe online snapshot via SQLite VACUUM INTO
+    const escapedPath = targetPath.replace(/'/g, "''");
+    this.db.exec(`VACUUM INTO '${escapedPath}'`);
+
+    const stat = fs.statSync(targetPath);
+    const created: BackupFileInfo = {
+      filename,
+      sizeBytes: stat.size,
+      createdAt: Math.round(stat.mtimeMs),
+    };
+
+    const allBackups = this.listBackups(dir);
+    const toPrune = selectBackupsToPrune(
+      allBackups.map((b) => b.filename),
+      maxKeep
+    );
+    const pruned: string[] = [];
+    for (const oldName of toPrune) {
+      if (!SAFE_BACKUP_FILENAME_RE.test(oldName)) continue;
+      const oldPath = path.resolve(dir, oldName);
+      if (!oldPath.startsWith(dir + path.sep)) continue;
+      try {
+        fs.unlinkSync(oldPath);
+        pruned.push(oldName);
+      } catch {
+        // Ignore if already removed
+      }
+    }
+
+    const backups = this.listBackups(dir);
+    return { created, pruned, backups };
+  }
+
+  public close(): void {
+    this.db.close();
   }
 }

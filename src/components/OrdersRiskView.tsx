@@ -87,6 +87,7 @@ export function OrdersRiskView({
   const [ovTrailingBuy, setOvTrailingBuy] = useState<'INHERIT' | 'ON' | 'OFF'>('INHERIT');
   const [ovGridTp, setOvGridTp] = useState<'INHERIT' | 'ON' | 'OFF'>('INHERIT');
   const [savingOverride, setSavingOverride] = useState(false);
+  const [overrideFeedback, setOverrideFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
     setForm(config);
@@ -175,6 +176,7 @@ export function OrdersRiskView({
     if (ovGridTp !== 'INHERIT') payload.gridTakeProfitEnabled = ovGridTp === 'ON';
 
     setSavingOverride(true);
+    setOverrideFeedback(null);
     try {
       await onSaveSymbolOverride(ovSymbol, payload);
       setOvQuote('');
@@ -183,8 +185,34 @@ export function OrdersRiskView({
       setOvGain('');
       setOvTrailingBuy('INHERIT');
       setOvGridTp('INHERIT');
+      setOverrideFeedback({
+        tone: 'ok',
+        text: `Override konfigurasi khusus untuk ${ovSymbol} berhasil disimpan.`,
+      });
+    } catch (err) {
+      const apiErr = err as StructuredApiError;
+      const detailMsg = apiErr.issues?.[0]?.message || apiErr.message || 'Gagal menyimpan override pair.';
+      setOverrideFeedback({ tone: 'err', text: detailMsg });
     } finally {
       setSavingOverride(false);
+    }
+  };
+
+  const handleDeleteOverride = async (symbol: string) => {
+    if (!authenticated) {
+      onRequestUnlock();
+      return;
+    }
+    setOverrideFeedback(null);
+    try {
+      await onDeleteSymbolOverride(symbol);
+      setOverrideFeedback({
+        tone: 'ok',
+        text: `Override ${symbol} dihapus — kembali memakai konfigurasi global.`,
+      });
+    } catch (err) {
+      const apiErr = err as StructuredApiError;
+      setOverrideFeedback({ tone: 'err', text: apiErr.message || `Gagal menghapus override ${symbol}.` });
     }
   };
 
@@ -581,6 +609,15 @@ export function OrdersRiskView({
               </div>
             </form>
 
+            {overrideFeedback && (
+              <p
+                role="status"
+                className={`text-xs ${overrideFeedback.tone === 'err' ? 'text-[#FCA5A5]' : 'text-[#86EFAC]'}`}
+              >
+                {overrideFeedback.text}
+              </p>
+            )}
+
             {overrideEntries.length > 0 && (
               <div className="overflow-x-auto border border-[#1E2634] rounded">
                 <table className="w-full text-left border-collapse">
@@ -615,7 +652,7 @@ export function OrdersRiskView({
                         <td className="py-2 px-3 text-right font-sans">
                           <button
                             type="button"
-                            onClick={() => void onDeleteSymbolOverride(sym)}
+                            onClick={() => void handleDeleteOverride(sym)}
                             aria-label={`Hapus override ${sym}`}
                             className="px-2.5 py-1 text-xs rounded border border-[#2A3446] text-[#CBD5E1] hover:border-[#F87171] hover:text-[#F87171] transition-colors inline-flex items-center gap-1"
                           >

@@ -5,6 +5,11 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 
+def _to_ms(ts_raw: Any) -> int:
+    val = float(ts_raw)
+    return int(val * 1000) if val < 1e12 else int(val)
+
+
 def compute_performance_analytics(
     trades: List[Dict[str, Any]], initial_balance_usdt: float = 10000.0
 ) -> Dict[str, Any]:
@@ -34,7 +39,7 @@ def compute_performance_analytics(
 
     equity_curve = [
         {
-            "timestamp": int(float(ordered[0].get("timestamp", time.time())) * 1000)
+            "timestamp": _to_ms(ordered[0].get("timestamp", time.time()))
             if ordered
             else int(time.time() * 1000),
             "equity": round(equity, 2),
@@ -83,8 +88,7 @@ def compute_performance_analytics(
             entry["wins"] += 1
         entry["net_pnl_usdt"] += pnl
 
-        ts_raw = float(t.get("timestamp", time.time()))
-        ts_ms = int(ts_raw * 1000) if ts_raw < 1e12 else int(ts_raw)
+        ts_ms = _to_ms(t.get("timestamp", time.time()))
         equity_curve.append({"timestamp": ts_ms, "equity": round(equity, 2), "pnl": round(pnl, 4)})
 
     closed_count = len(closed)
@@ -136,7 +140,8 @@ def compute_performance_analytics(
 
 def _safe_csv_cell(val: Any) -> str:
     raw = "" if val is None else str(val)
-    if raw and raw[0] in ("=", "+", "-", "@"):
+    stripped = raw.lstrip(" \t\r\n")
+    if raw and (raw[0] in ("=", "+", "-", "@", "\t", "\r") or (stripped and stripped[0] in ("=", "+", "-", "@"))):
         return "'" + raw
     return raw
 

@@ -5,6 +5,7 @@ import type {
   BacktestComparisonResult,
   BacktestRequest,
   BacktestResult,
+  BackupFileInfo,
   BotConfig,
   CandlePoint,
   ExchangeHardeningSnapshot,
@@ -14,6 +15,7 @@ import type {
   MarketFeedSource,
   PairLock,
   PerformanceSummary,
+  ProductionReadinessReport,
   ProtectionsSnapshot,
   ReconciliationReport,
   SymbolConfigOverride,
@@ -47,6 +49,7 @@ import {
   type ErrorStatsSnapshot,
 } from '../engine/hardening';
 import { formatPrometheusMetrics } from '../engine/metrics';
+import { evaluateProductionReadiness } from '../engine/opsReadiness';
 import { DEFAULT_PROTECTIONS_CONFIG, ProtectionManager } from '../engine/protections';
 import {
   TerminalOrderTracker,
@@ -151,6 +154,7 @@ export class TradingEngine {
   private liveAnchoredSymbols = new Set<string>();
   private tickTimer: NodeJS.Timeout | null = null;
   private listeners = new Set<(snapshot: SystemSnapshot) => void>();
+  private operatorAuthProvider: () => boolean = () => false;
 
   constructor(db: AuditDatabase) {
     this.db = db;
@@ -199,6 +203,8 @@ export class TradingEngine {
         getPerformanceSummary: () => this.formatPerformanceText(),
         getStrategySummary: () => this.formatStrategyText(),
         getHealthSummary: () => this.formatHealthText(),
+        getReadinessSummary: () => this.formatReadinessText(),
+        getWatchesSummary: () => this.formatWatchesText(),
         runReconciliation: async () => {
           const report = await this.reconcileExchangeState('TelegramRPC');
           return this.formatReconciliationText(report);
@@ -287,7 +293,10 @@ export class TradingEngine {
     const msg = `[FATAL/${classified.code}] ${context}: ${classified.message}`;
     this.log('ERROR', module, msg);
     if (classified.shouldAlertTelegram) {
-      void this.telegram.sendAlert(`ALERT ${module}\n${msg}`);
+      void this.telegram.sendAlert(`ALERT ${module}\n${msg}`, {
+        dedupeKey: `fatal:${module}:${classified.code}`,
+        force: false,
+      });
     }
   }
 
@@ -883,7 +892,7 @@ export class TradingEngine {
         });
         if (gridEval.shouldSell && gridEval.stepIndex !== null) {
           if (gridEval.isFinalExit) {
-            await this.closePosition(sym, currentPrice, 'TAKE_PROFIT_FILLED');
+            await this.closePosition(sym, currentPrice, 'GRID_TP_FINAL');
           } else {
             await this.executePartialGridSell(sym, currentPrice, gridEval.sellQuantity, gridEval.stepIndex);
           }
@@ -915,6 +924,26 @@ export class TradingEngine {
 
       const qtyToSell = Math.min(pos.quantity, sellQuantity);
       if (qtyToSell <= 0) return;
+
+      // Cancel any legacy single TP limit order first so asset balance is free for partial Grid TP sell
+      if (pos.takeProfitOrderId) {
+        const tpTracked = this.trackedOrders.get(pos.takeProfitOrderId);
+        if (tpTracked) tpTracked.status = 'CANCEL_IN_FLIGHT';
+        try {
+          await this.binance.cancelOrder(
+            sym,
+            pos.takeProfitOrderId,
+            this.config.executionMode,
+            tpTracked?.clientOrderId
+          );
+        } catch {
+          // Proceed even if already canceled on exchange
+        }
+        this.terminalOrders.markTerminal(pos.takeProfitOrderId, tpTracked?.clientOrderId);
+        this.trackedOrders.delete(pos.takeProfitOrderId);
+        pos.takeProfitOrderId = null;
+        this.db.savePosition(pos);
+      }
 
       const sellCid = buildClientOrderId('tp', sym);
       try {
@@ -961,7 +990,7 @@ export class TradingEngine {
         this.symbolQueue.markOrderConfirmed(sym, this.config.postConfirmCooldownSec);
         const msg = `GRID TP Step #${stepIndex} ${sym} | Jual parsial ${actualQty} @ ${sellFill.avgPrice} | PnL: ${partialPnl >= 0 ? '+' : ''}${partialPnl.toFixed(2)} USDT | Sisa qty: ${pos.quantity}`;
         this.log('EXEC', 'GridTakeProfit', msg);
-        void this.telegram.sendAlert(msg);
+        void this.telegram.sendAlert(msg, { dedupeKey: `grid_tp:${sym}:${stepIndex}`, force: true });
         this.broadcast();
       } catch (err) {
         this.handleExchangeError('GridTakeProfit', `Gagal jual parsial Step #${stepIndex} ${sym}`, err);
@@ -1172,7 +1201,7 @@ export class TradingEngine {
 
       const summary = `[${buyFill.transport}] BUY ${buyFill.executedQty} ${sym} @ ${buyFill.avgPrice} (${buyFill.clientOrderId}) | ${tpSummary} | Trail SL @ ${trailingStopPrice}`;
       this.log('EXEC', 'Execution', summary);
-      void this.telegram.sendAlert(`ENTRY ${sym}\n${summary}`);
+      void this.telegram.sendAlert(`ENTRY ${sym}\n${summary}`, { dedupeKey: `entry:${sym}`, force: true });
       this.broadcast();
       return { ok: true, message: summary };
     } catch (err) {
@@ -1187,7 +1216,7 @@ export class TradingEngine {
   private async closePosition(
     symbol: string,
     exitPrice: number,
-    reason: 'TAKE_PROFIT_FILLED' | 'TRAILING_STOP_TRIGGERED' | 'FORCE_SELL' | 'PANIC_EXIT'
+    reason: 'TAKE_PROFIT_FILLED' | 'GRID_TP_FINAL' | 'TRAILING_STOP_TRIGGERED' | 'FORCE_SELL' | 'PANIC_EXIT'
   ): Promise<string> {
     const sym = symbol.toUpperCase();
     return this.symbolQueue.runExclusive(sym, () =>
@@ -1198,12 +1227,12 @@ export class TradingEngine {
   private async closePositionUnlocked(
     sym: string,
     exitPrice: number,
-    reason: 'TAKE_PROFIT_FILLED' | 'TRAILING_STOP_TRIGGERED' | 'FORCE_SELL' | 'PANIC_EXIT'
+    reason: 'TAKE_PROFIT_FILLED' | 'GRID_TP_FINAL' | 'TRAILING_STOP_TRIGGERED' | 'FORCE_SELL' | 'PANIC_EXIT'
   ): Promise<string> {
     const pos = this.activePositions.get(sym);
     if (!pos) return `Tidak ada posisi aktif pada ${sym}.`;
 
-    // Cancel pending Take-Profit limit order first if not already filled
+    // Cancel pending Take-Profit limit order first if not already filled (including when switching to Grid TP mid-position)
     if (pos.takeProfitOrderId && reason !== 'TAKE_PROFIT_FILLED') {
       const tpTracked = this.trackedOrders.get(pos.takeProfitOrderId);
       if (tpTracked) tpTracked.status = 'CANCEL_IN_FLIGHT';
@@ -1226,7 +1255,13 @@ export class TradingEngine {
     }
 
     const exitPrefix =
-      reason === 'PANIC_EXIT' ? 'pnc' : reason === 'FORCE_SELL' ? 'man' : 'sl';
+      reason === 'PANIC_EXIT'
+        ? 'pnc'
+        : reason === 'FORCE_SELL'
+          ? 'man'
+          : reason === 'TAKE_PROFIT_FILLED' || reason === 'GRID_TP_FINAL'
+            ? 'tp'
+            : 'sl';
     const sellCid = buildClientOrderId(exitPrefix, sym);
 
     const sellFill = await this.binance.placeMarketSell(
@@ -1288,7 +1323,7 @@ export class TradingEngine {
 
     const msg = `EXIT ${sym} (${reason}) | Qty ${sellFill.executedQty} @ ${sellFill.avgPrice} [${sellFill.clientOrderId}] | Net PnL: ${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(2)} USDT`;
     this.log('EXEC', 'PositionManager', msg);
-    void this.telegram.sendAlert(msg);
+    void this.telegram.sendAlert(msg, { dedupeKey: `exit:${sym}:${reason}`, force: true });
     this.broadcast();
     return msg;
   }
@@ -1409,7 +1444,7 @@ export class TradingEngine {
 
     const summary = `PANIC EXIT selesai: ${canceledCount} limit order dibatalkan, ${closedCount} posisi dilikuidasi. Engine DIJEDA.`;
     this.log('WARN', 'PanicExit', summary);
-    void this.telegram.sendAlert(summary);
+    void this.telegram.sendAlert(summary, { dedupeKey: 'panic_exit', force: true });
     this.broadcast();
     return summary;
   }
@@ -1792,6 +1827,69 @@ export class TradingEngine {
   public getPrometheusMetrics(wsClients = 0): string {
     const uptimeSec = Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000));
     return formatPrometheusMetrics(this.getSnapshot(), uptimeSec, wsClients);
+  }
+
+  public setOperatorAuthProvider(provider: () => boolean): void {
+    this.operatorAuthProvider = provider;
+  }
+
+  public getProductionReadiness(operatorAuthConfigured?: boolean): ProductionReadinessReport {
+    const hardening = this.getHardeningSnapshot();
+    const backups = this.db.listBackups();
+    return evaluateProductionReadiness({
+      executionMode: this.config.executionMode,
+      operatorAuthConfigured: operatorAuthConfigured ?? this.operatorAuthProvider(),
+      binanceCredentialsConfigured: this.binance.hasCredentials(),
+      protectionsEnabled: this.config.protections.enabled,
+      maxDailyLossUsdt: this.config.maxDailyLossUsdt,
+      apiWeightThrottled: hardening.apiWeight.throttled,
+      apiWeightUtilizationPct: hardening.apiWeight.utilizationPct,
+      exchangeFiltersSource: hardening.exchangeFilters.source,
+      exchangeFiltersCached: hardening.exchangeFilters.cachedSymbolsCount,
+      telegramConfigured: this.telegram.isConfigured(),
+      backups,
+      dbOk: this.db.isHealthy(),
+      circuitBreakerTripped: this.circuitBreakerTripped,
+    });
+  }
+
+  public createDatabaseBackup(maxKeep = 7): {
+    created: BackupFileInfo;
+    pruned: string[];
+    backups: BackupFileInfo[];
+  } {
+    const res = this.db.createBackup(maxKeep);
+    this.log(
+      'INFO',
+      'OpsBackup',
+      `Snapshot SQLite WAL dibuat: ${res.created.filename} (${Math.max(1, Math.round(res.created.sizeBytes / 1024))} KB${res.pruned.length > 0 ? `, ${res.pruned.length} arsip lama dipangkas` : ''}).`
+    );
+    this.broadcast();
+    return res;
+  }
+
+  private formatReadinessText(): string {
+    const report = this.getProductionReadiness();
+    const icon = (s: string) => (s === 'PASS' ? '[OK]' : s === 'WARN' ? '[WARN]' : '[FAIL]');
+    const lines = [
+      `Audit Kesiapan Produksi: ${report.verdict} (${report.score}/100)`,
+      `Ringkasan: ${report.passCount} PASS · ${report.warnCount} WARN · ${report.failCount} FAIL | Arsip Backup: ${report.backups.length}`,
+      ...report.checks.map((c) => `${icon(c.status)} ${c.label}: ${c.detail}`),
+    ];
+    return lines.join('\n');
+  }
+
+  private formatWatchesText(): string {
+    const watches = this.trailingBuy.listWatches();
+    if (watches.length === 0) {
+      return `Trailing Buy Armed: 0 pair (fitur global: ${this.config.trailingBuyEnabled ? 'AKTIF' : 'OFF'}).`;
+    }
+    const now = Date.now();
+    const lines = watches.map((w) => {
+      const remSec = Math.max(0, Math.round((w.expiresAt - now) / 1000));
+      return `- ${w.symbol}: dasar ${w.lowestPrice} | target rebound ${w.reboundTargetPrice} (+${w.reboundPct}%) | sisa ${remSec}d`;
+    });
+    return [`Trailing Buy Armed (${watches.length} pair):`, ...lines].join('\n');
   }
 
   private formatHealthText(): string {

@@ -6,6 +6,12 @@ from typing import Dict
 VALID_PREFIXES = {
     "vol_": "Entry Sinyal Volatilitas",
     "tp_": "Limit Take-Profit",
+    "gtp_": "Grid Take-Profit",
+    "g1_": "Grid Take-Profit Step #1",
+    "g2_": "Grid Take-Profit Step #2",
+    "g3_": "Grid Take-Profit Step #3",
+    "g4_": "Grid Take-Profit Step #4",
+    "g5_": "Grid Take-Profit Step #5",
     "sl_": "Exit Trailing Stop-Loss",
     "man_": "Order Manual Operator",
     "pnc_": "Likuidasi Panic Exit",
@@ -48,9 +54,12 @@ class TerminalOrderTracker:
         self.max_entries = max(64, max_entries)
         self._terminal: "OrderedDict[int, Dict[str, object]]" = OrderedDict()
 
-    def mark_terminal(self, order_id: int, status: str) -> None:
+    def mark_terminal(self, order_id: int, status: str, client_order_id: str = "") -> None:
         oid = int(order_id)
-        self._terminal[oid] = {"status": status, "at": time.time()}
+        entry: Dict[str, object] = {"status": status, "at": time.time()}
+        if client_order_id:
+            entry["client_order_id"] = client_order_id
+        self._terminal[oid] = entry
         self._terminal.move_to_end(oid)
         while len(self._terminal) > self.max_entries:
             self._terminal.popitem(last=False)

@@ -24,9 +24,13 @@ class ExchangeReconciler:
         for sym in symbols:
             clean_sym = sym.upper()
             try:
-                remote_open = self.rest.get_open_orders(clean_sym)
+                remote_open = self.rest.get_open_orders(clean_sym) or []
                 exchange_open_orders += len(remote_open)
-                remote_ids = {int(o["orderId"]) for o in remote_open if o.get("orderId")}
+                remote_ids = {
+                    int(o["orderId"])
+                    for o in remote_open
+                    if isinstance(o, dict) and o.get("orderId")
+                }
 
                 for oid, tracked in list(self.executor.orders.items()):
                     if tracked.symbol == clean_sym and oid not in remote_ids:
@@ -36,7 +40,7 @@ class ExchangeReconciler:
                             f"Order lokal #{oid} ({clean_sym}) tidak lagi terbuka di Binance — ditandai terminal."
                         )
 
-                trades = self.rest.get_my_trades_bounded(clean_sym, limit=200, max_pages=2)
+                trades = self.rest.get_my_trades_bounded(clean_sym, limit=200, max_pages=2) or []
                 synced_trades += len(trades)
             except Exception as err:
                 degraded = True

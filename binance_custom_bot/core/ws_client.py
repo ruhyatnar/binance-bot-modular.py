@@ -1,12 +1,19 @@
 import logging
 import time
 import uuid
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 from unicorn_binance_websocket_api import BinanceWebSocketApiManager
+from core.hardening import classify_exchange_error
 from core.order_identity import next_backoff_secs
 from core.rest_client import BinanceExecutionClient
 
 logger = logging.getLogger("SpeedExecutionEngine")
+
+
+class _WsExchangeError(RuntimeError):
+    def __init__(self, code: Any, message: str):
+        self.code = code
+        super().__init__(f"WS API error [code={code}]: {message}")
 
 
 class SpeedExecutionEngine:
@@ -63,11 +70,31 @@ class SpeedExecutionEngine:
             self.init_ws_connection()
 
     @staticmethod
+    def _extract_ws_result(resp: Any) -> Optional[Dict[str, Any]]:
+        """
+        Unwrap Binance WebSocket API JSON-RPC envelopes (`{"status": 200, "result": {...}}`)
+        and raise `_WsExchangeError` on explicit Binance error envelopes so fatal rejects
+        are never blindly retried as duplicate REST orders.
+        """
+        if not isinstance(resp, dict):
+            return None
+        if isinstance(resp.get("error"), dict):
+            err = resp["error"]
+            raise _WsExchangeError(err.get("code", resp.get("status")), str(err.get("msg", err)))
+        if "result" in resp:
+            status_code = resp.get("status", 200)
+            if isinstance(status_code, int) and status_code >= 400:
+                raise _WsExchangeError(status_code, str(resp))
+            result = resp.get("result")
+            return dict(result) if isinstance(result, dict) else None
+        return dict(resp)
+
+    @staticmethod
     def parse_fill(resp: Dict[str, Any], fallback_price: float) -> Tuple[int, float, float]:
-        order_id = int(resp.get("orderId", 0))
-        executed_qty = float(resp.get("executedQty", 0.0))
-        cum_quote = float(resp.get("cummulativeQuoteQty", 0.0))
-        avg_price = (cum_quote / executed_qty) if (executed_qty > 0 and cum_quote > 0) else fallback_price
+        order_id = int(resp.get("orderId") or 0)
+        executed_qty = float(resp.get("executedQty") or 0.0)
+        cum_quote = float(resp.get("cummulativeQuoteQty") or 0.0)
+        avg_price = (cum_quote / executed_qty) if (executed_qty > 0 and cum_quote > 0) else float(fallback_price)
         return order_id, executed_qty, avg_price
 
     def place_fast_market_buy(
@@ -85,17 +112,22 @@ class SpeedExecutionEngine:
                 }
                 if new_client_order_id:
                     params["newClientOrderId"] = new_client_order_id[:36]
-                res = self.ubwa.send_websocket_api_request(
+                raw = self.ubwa.send_websocket_api_request(
                     stream_id=self.ws_stream_id,
                     method="order.place",
                     params=params,
                     request_id=req_id,
                 )
-                if isinstance(res, dict) and res.get("orderId"):
+                res = self._extract_ws_result(raw)
+                if res and res.get("orderId"):
                     self.fallback_rest.weight_guard.record_estimated_weight(1)
                     res["_transport"] = "WS_API"
                     res["clientOrderId"] = res.get("clientOrderId") or new_client_order_id
                     return res
+            except _WsExchangeError as ws_err:
+                if classify_exchange_error(ws_err).severity == "FATAL":
+                    raise
+                logger.warning("WS Market Buy transient (%s). Beralih ke REST...", ws_err)
             except Exception as err:
                 logger.warning("WS Market Buy gagal (%s). Beralih ke REST...", err)
 
@@ -107,7 +139,7 @@ class SpeedExecutionEngine:
     def place_fast_market_sell(
         self, symbol: str, quantity: float, new_client_order_id: str = ""
     ) -> Dict[str, Any]:
-        qty_str, _ = self.fallback_rest.format_order_params(symbol, quantity, 100.0)
+        qty_str = self.fallback_rest.format_quantity(symbol, quantity)
         self.ensure_ws_connection()
         if self.ws_stream_id and self.ubwa.is_stream_active(self.ws_stream_id):
             try:
@@ -119,17 +151,22 @@ class SpeedExecutionEngine:
                 }
                 if new_client_order_id:
                     params["newClientOrderId"] = new_client_order_id[:36]
-                res = self.ubwa.send_websocket_api_request(
+                raw = self.ubwa.send_websocket_api_request(
                     stream_id=self.ws_stream_id,
                     method="order.place",
                     params=params,
                     request_id=str(uuid.uuid4()),
                 )
-                if isinstance(res, dict) and res.get("orderId"):
+                res = self._extract_ws_result(raw)
+                if res and res.get("orderId"):
                     self.fallback_rest.weight_guard.record_estimated_weight(1)
                     res["_transport"] = "WS_API"
                     res["clientOrderId"] = res.get("clientOrderId") or new_client_order_id
                     return res
+            except _WsExchangeError as ws_err:
+                if classify_exchange_error(ws_err).severity == "FATAL":
+                    raise
+                logger.warning("WS Market Sell transient (%s). Beralih ke REST...", ws_err)
             except Exception as err:
                 logger.warning("WS Market Sell gagal (%s). Beralih ke REST...", err)
 
@@ -155,17 +192,22 @@ class SpeedExecutionEngine:
                 }
                 if new_client_order_id:
                     params["newClientOrderId"] = new_client_order_id[:36]
-                res = self.ubwa.send_websocket_api_request(
+                raw = self.ubwa.send_websocket_api_request(
                     stream_id=self.ws_stream_id,
                     method="order.place",
                     params=params,
                     request_id=str(uuid.uuid4()),
                 )
-                if isinstance(res, dict) and res.get("orderId"):
+                res = self._extract_ws_result(raw)
+                if res and res.get("orderId"):
                     self.fallback_rest.weight_guard.record_estimated_weight(1)
                     res["_transport"] = "WS_API"
                     res["clientOrderId"] = res.get("clientOrderId") or new_client_order_id
                     return res
+            except _WsExchangeError as ws_err:
+                if classify_exchange_error(ws_err).severity == "FATAL":
+                    raise
+                logger.warning("WS Limit Sell transient (%s). Beralih ke REST...", ws_err)
             except Exception as err:
                 logger.warning("WS Limit Sell gagal (%s). Beralih ke REST...", err)
 
@@ -177,13 +219,25 @@ class SpeedExecutionEngine:
     def cancel_order(self, symbol: str, order_id: int) -> Dict[str, Any]:
         if self.ws_stream_id and self.ubwa.is_stream_active(self.ws_stream_id):
             try:
-                res = self.ubwa.send_websocket_api_request(
+                raw = self.ubwa.send_websocket_api_request(
                     stream_id=self.ws_stream_id,
                     method="order.cancel",
-                    params={"symbol": symbol.upper(), "orderId": order_id},
+                    params={"symbol": symbol.upper(), "orderId": int(order_id)},
+                    request_id=str(uuid.uuid4()),
                 )
-                self.fallback_rest.weight_guard.record_estimated_weight(1)
-                return res
+                res = self._extract_ws_result(raw)
+                if res and (res.get("orderId") or res.get("status")):
+                    self.fallback_rest.weight_guard.record_estimated_weight(1)
+                    return res
+            except _WsExchangeError as ws_err:
+                if classify_exchange_error(ws_err).severity == "FATAL":
+                    raise
             except Exception:
                 pass
         return self.fallback_rest.cancel_order(symbol, order_id)
+
+    def stop(self) -> None:
+        try:
+            self.ubwa.stop_manager_with_all_streams()
+        except Exception:
+            pass

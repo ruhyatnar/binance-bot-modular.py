@@ -17,6 +17,7 @@ import type {
   ApiErrorEnvelope,
   AuthStatusResponse,
   BotConfig,
+  ProductionReadinessReport,
   SymbolConfigOverride,
   SystemSnapshot,
   ValidationIssue,
@@ -369,6 +370,25 @@ export default function App() {
         `Rekonsiliasi selesai (${rep?.status ?? 'OK'} · ${rep?.prunedStaleOrders ?? 0} order stale dibersihkan).`
       );
     });
+  };
+
+  const handleCreateBackup = async (): Promise<ProductionReadinessReport | null> => {
+    if (!authToken) {
+      setAuthModalOpen(true);
+      return null;
+    }
+    try {
+      const data = await authFetch('/api/v1/ops/backup', { method: 'POST' }, authToken);
+      const created = data.created as { filename?: string; sizeBytes?: number } | undefined;
+      showNotice(
+        'ok',
+        `Backup SQLite WAL berhasil dibuat: ${created?.filename ?? 'snapshot.db'} (${Math.max(1, Math.round((created?.sizeBytes ?? 0) / 1024))} KB).`
+      );
+      return (data.readiness as ProductionReadinessReport | undefined) ?? null;
+    } catch (err) {
+      showNotice('err', (err as Error).message);
+      return null;
+    }
   };
 
   const activeNavTitle = NAV_ITEMS.find((i) => i.id === activeTab)?.label ?? 'Terminal Trading';
@@ -822,7 +842,11 @@ export default function App() {
               onRequestUnlock={() => setAuthModalOpen(true)}
             />
           ) : (
-            <PythonBundleView />
+            <PythonBundleView
+              authenticated={authenticated}
+              onCreateBackup={handleCreateBackup}
+              onRequestUnlock={() => setAuthModalOpen(true)}
+            />
           )}
         </main>
       </div>
