@@ -1,25 +1,33 @@
-# High-Speed WebSocket API & Local Depth Cache (UNICORN Suite + picows)
-unicorn-binance-suite>=2.1.1
-unicorn-binance-websocket-api>=2.0.0
-unicorn-binance-local-depth-cache>=1.0.0
-unicorn-binance-trailing-stop-loss>=1.0.0
-picows>=1.4.0
+# ==============================================================================
+# Binance Modular Algorithmic Trading Bot — Python Dependencies (Latest)
+# Tanpa pin versi agar pip selalu mengunduh rilis terbaru yang kompatibel.
+# ==============================================================================
 
-# Official Binance REST Fallback & Historical Klines
-binance-sdk-spot>=2.0.0
-python-binance>=1.0.37
+# High-Speed WebSocket API, Local Orderbook Depth Cache & Trailing Engine
+unicorn-binance-suite
+unicorn-binance-websocket-api
+unicorn-binance-local-depth-cache
+unicorn-binance-rest-api
+unicorn-binance-trailing-stop-loss
+picows
 
-# Async Web Gateway, Auth & Telegram RPC
-fastapi>=0.110.0
-uvicorn>=0.28.0
-websockets>=12.0
-PyJWT>=2.8.0
-httpx>=0.27.0
+# Official Binance Spot REST SDK & Historical Klines Client
+binance-sdk-spot
+python-binance
 
-# Data Processing & Config
-pandas>=2.2.0
-numpy>=1.26.0
-pyyaml>=6.0.1
+# Async API Gateway, WebSockets, Validation, Auth & Telegram RPC
+fastapi
+uvicorn[standard]
+pydantic
+websockets
+PyJWT
+httpx
 
-# Automated Verification
-pytest>=8.0.0
+# Data Processing, Configuration & TLS Certificates
+pandas
+numpy
+PyYAML
+certifi
+
+# Automated Testing
+pytest
