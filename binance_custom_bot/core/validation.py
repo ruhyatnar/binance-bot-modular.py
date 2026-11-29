@@ -111,6 +111,23 @@ def validate_config(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
     if max_rsi < 30 or max_rsi > 95:
         issues.append({"field": "risk_guardrails.max_rsi_entry", "message": "Batas RSI entri harus antara 30 - 95."})
 
+    api_weight_pct = float(risk.get("api_weight_limit_pct", 80))
+    post_confirm_cd = float(risk.get("post_confirm_cooldown_seconds", 5))
+    if api_weight_pct < 20 or api_weight_pct > 95:
+        issues.append(
+            {
+                "field": "risk_guardrails.api_weight_limit_pct",
+                "message": "Batas API weight harus antara 20% - 95%.",
+            }
+        )
+    if post_confirm_cd < 0 or post_confirm_cd > 60:
+        issues.append(
+            {
+                "field": "risk_guardrails.post_confirm_cooldown_seconds",
+                "message": "Jeda pasca-konfirmasi order harus antara 0 - 60 detik.",
+            }
+        )
+
     if isinstance(prot, dict):
         dd_pct = float(prot.get("max_drawdown_pct", 5.0))
         sl_limit = int(prot.get("stoploss_trade_limit", 3))
@@ -118,5 +135,47 @@ def validate_config(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
             issues.append({"field": "protections.max_drawdown_pct", "message": "Max drawdown harus antara 0.5% - 50%."})
         if sl_limit < 1 or sl_limit > 20:
             issues.append({"field": "protections.stoploss_trade_limit", "message": "Batas stop-loss guard harus antara 1 - 20."})
+
+    # Phase 5: Trailing Buy, Multi-Step Grid Take-Profit & Per-Symbol Overrides
+    from core.execution_strategies import validate_grid_sell_steps, validate_symbol_override
+
+    tb = strat.get("trailing_buy")
+    if isinstance(tb, dict):
+        reb = float(tb.get("rebound_pct", 0.35))
+        t_sec = int(tb.get("timeout_seconds", 120))
+        if reb < 0.1 or reb > 5.0:
+            issues.append(
+                {
+                    "field": "strategy.trailing_buy.rebound_pct",
+                    "message": "Rebound Trailing Buy harus antara 0.1% - 5%.",
+                }
+            )
+        if t_sec < 10 or t_sec > 900:
+            issues.append(
+                {
+                    "field": "strategy.trailing_buy.timeout_seconds",
+                    "message": "Timeout Trailing Buy harus antara 10 - 900 detik.",
+                }
+            )
+
+    gtp = strat.get("grid_take_profit")
+    if isinstance(gtp, dict) and "steps" in gtp:
+        issues.extend(validate_grid_sell_steps(gtp.get("steps")))
+
+    overrides = cfg.get("symbol_overrides")
+    if overrides is None:
+        overrides = strat.get("symbol_overrides")
+    if isinstance(overrides, dict):
+        for sym_key, ov_val in overrides.items():
+            if not isinstance(ov_val, dict):
+                issues.append(
+                    {
+                        "field": f"symbol_overrides.{sym_key}",
+                        "message": f"Override untuk {sym_key} harus berupa objek.",
+                    }
+                )
+                continue
+            _, ov_issues = validate_symbol_override(str(sym_key), ov_val, cfg)
+            issues.extend(ov_issues)
 
     return issues

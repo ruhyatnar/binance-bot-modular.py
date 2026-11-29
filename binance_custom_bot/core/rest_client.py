@@ -1,47 +1,60 @@
 import logging
 import math
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from binance_sdk_spot.spot import Spot
+from core.hardening import ApiWeightGuard, ExchangeFilterCache
 
 logger = logging.getLogger("BinanceRestClient")
 
 
 class BinanceExecutionClient:
-    """Official Binance Spot REST fallback connector with exchange filter enforcement."""
+    """Official Binance Spot REST fallback connector with TTL exchangeInfo cache & API weight guard."""
 
-    def __init__(self, api_key: str, api_secret: str, testnet: bool = True):
+    def __init__(
+        self,
+        api_key: str,
+        api_secret: str,
+        testnet: bool = True,
+        api_weight_limit_pct: float = 80.0,
+    ):
         base_url = "https://testnet.binance.vision" if testnet else "https://api.binance.com"
         self.spot = Spot(api_key=api_key, api_secret=api_secret, base_url=base_url)
-        self._filters_cache: Dict[str, Dict[str, Decimal]] = {}
+        self.filter_cache = ExchangeFilterCache(ttl_seconds=3600.0)
+        self.weight_guard = ApiWeightGuard(max_weight_1m=6000, limit_pct=api_weight_limit_pct)
+
+    def _record_response_weight(self, resp: Any, fallback_weight: int = 1) -> None:
+        headers = getattr(resp, "headers", None)
+        if isinstance(headers, dict):
+            w = headers.get("x-mbx-used-weight-1m") or headers.get("X-MBX-USED-WEIGHT-1M")
+            if w is not None:
+                self.weight_guard.record_header_weight(w)
+                return
+        self.weight_guard.record_estimated_weight(fallback_weight)
+
+    def refresh_exchange_filters(self, symbols: Optional[List[str]] = None, force: bool = False) -> int:
+        if not force and not self.filter_cache.is_expired():
+            return 0
+        try:
+            kwargs: Dict[str, Any] = {}
+            if symbols:
+                clean = list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
+                if len(clean) == 1:
+                    kwargs["symbol"] = clean[0]
+                elif len(clean) > 1:
+                    kwargs["symbols"] = clean
+            info = self.spot.exchange_info(**kwargs)
+            self._record_response_weight(info, fallback_weight=20)
+            return self.filter_cache.update_from_exchange_info(info)
+        except Exception as err:
+            logger.warning("Gagal menyegarkan exchange_info (%s); memakai cache/fallback.", err)
+            return 0
 
     def get_symbol_filters(self, symbol: str) -> Dict[str, Decimal]:
         sym = symbol.upper()
-        if sym in self._filters_cache:
-            return self._filters_cache[sym]
-
-        defaults = {
-            "tickSize": Decimal("0.01"),
-            "stepSize": Decimal("0.001"),
-            "minNotional": Decimal("5.0"),
-        }
-        try:
-            info = self.spot.exchange_info(symbol=sym)
-            symbols = info.get("symbols", [])
-            if symbols:
-                for f in symbols[0].get("filters", []):
-                    ftype = f.get("filterType")
-                    if ftype == "PRICE_FILTER":
-                        defaults["tickSize"] = Decimal(str(f["tickSize"])).normalize()
-                    elif ftype == "LOT_SIZE":
-                        defaults["stepSize"] = Decimal(str(f["stepSize"])).normalize()
-                    elif ftype in ("MIN_NOTIONAL", "NOTIONAL"):
-                        defaults["minNotional"] = Decimal(str(f.get("minNotional", "5.0")))
-        except Exception as err:
-            logger.warning("Gagal mengambil exchange_info %s (%s); memakai filter default.", sym, err)
-
-        self._filters_cache[sym] = defaults
-        return defaults
+        if self.filter_cache.is_expired():
+            self.refresh_exchange_filters([sym], force=False)
+        return self.filter_cache.get_filter(sym)
 
     def format_order_params(self, symbol: str, quantity: float, price: float) -> Tuple[str, str]:
         flt = self.get_symbol_filters(symbol)
@@ -62,7 +75,9 @@ class BinanceExecutionClient:
         }
         if new_client_order_id:
             params["newClientOrderId"] = new_client_order_id[:36]
-        return self.spot.new_order(**params)
+        res = self.spot.new_order(**params)
+        self._record_response_weight(res, fallback_weight=1)
+        return res
 
     def execute_market_sell(
         self, symbol: str, quantity: float, new_client_order_id: str = ""
@@ -77,7 +92,9 @@ class BinanceExecutionClient:
         }
         if new_client_order_id:
             params["newClientOrderId"] = new_client_order_id[:36]
-        return self.spot.new_order(**params)
+        res = self.spot.new_order(**params)
+        self._record_response_weight(res, fallback_weight=1)
+        return res
 
     def place_limit_sell(
         self, symbol: str, quantity: float, price: float, new_client_order_id: str = ""
@@ -93,13 +110,19 @@ class BinanceExecutionClient:
         }
         if new_client_order_id:
             params["newClientOrderId"] = new_client_order_id[:36]
-        return self.spot.new_order(**params)
+        res = self.spot.new_order(**params)
+        self._record_response_weight(res, fallback_weight=1)
+        return res
 
     def cancel_order(self, symbol: str, order_id: int) -> Dict[str, Any]:
-        return self.spot.cancel_order(symbol=symbol.upper(), orderId=order_id)
+        res = self.spot.cancel_order(symbol=symbol.upper(), orderId=order_id)
+        self._record_response_weight(res, fallback_weight=1)
+        return res
 
     def get_open_orders(self, symbol: str) -> list:
-        return self.spot.get_open_orders(symbol=symbol.upper())
+        res = self.spot.get_open_orders(symbol=symbol.upper())
+        self._record_response_weight(res, fallback_weight=6)
+        return res
 
     def get_my_trades_bounded(
         self, symbol: str, limit: int = 500, max_pages: int = 5

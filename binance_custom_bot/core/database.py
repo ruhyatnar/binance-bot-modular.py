@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import time
@@ -43,14 +44,24 @@ class AuditDatabase:
                     symbol TEXT PRIMARY KEY,
                     entry_price REAL NOT NULL,
                     quantity REAL NOT NULL,
+                    initial_quantity REAL,
                     highest_price REAL NOT NULL,
                     trailing_stop_price REAL NOT NULL,
                     take_profit_price REAL NOT NULL,
                     take_profit_order_id INTEGER,
+                    executed_grid_steps_json TEXT DEFAULT '[]',
+                    realized_partial_pnl_usdt REAL DEFAULT 0,
                     opened_at REAL NOT NULL
                 )
                 """
             )
+            pos_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(open_positions)").fetchall()}
+            if "initial_quantity" not in pos_cols:
+                self.conn.execute("ALTER TABLE open_positions ADD COLUMN initial_quantity REAL")
+            if "executed_grid_steps_json" not in pos_cols:
+                self.conn.execute("ALTER TABLE open_positions ADD COLUMN executed_grid_steps_json TEXT DEFAULT '[]'")
+            if "realized_partial_pnl_usdt" not in pos_cols:
+                self.conn.execute("ALTER TABLE open_positions ADD COLUMN realized_partial_pnl_usdt REAL DEFAULT 0")
             self.conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS pair_locks (
@@ -108,23 +119,29 @@ class AuditDatabase:
         trailing_stop_price: float,
         take_profit_price: float,
         take_profit_order_id: Optional[int],
+        initial_quantity: Optional[float] = None,
+        executed_grid_steps: Optional[List[int]] = None,
+        realized_partial_pnl_usdt: float = 0.0,
     ) -> None:
         with self.conn:
             self.conn.execute(
                 """
                 INSERT OR REPLACE INTO open_positions
-                (symbol, entry_price, quantity, highest_price, trailing_stop_price,
-                 take_profit_price, take_profit_order_id, opened_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (symbol, entry_price, quantity, initial_quantity, highest_price, trailing_stop_price,
+                 take_profit_price, take_profit_order_id, executed_grid_steps_json, realized_partial_pnl_usdt, opened_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     symbol.upper(),
                     entry_price,
                     quantity,
+                    quantity if initial_quantity is None or initial_quantity <= 0 else float(initial_quantity),
                     highest_price,
                     trailing_stop_price,
                     take_profit_price,
                     take_profit_order_id,
+                    json.dumps(list(executed_grid_steps or [])),
+                    float(realized_partial_pnl_usdt),
                     time.time(),
                 ),
             )
@@ -135,7 +152,18 @@ class AuditDatabase:
 
     def load_open_positions(self) -> List[Dict]:
         rows = self.conn.execute("SELECT * FROM open_positions").fetchall()
-        return [dict(r) for r in rows]
+        out: List[Dict] = []
+        for r in rows:
+            d = dict(r)
+            raw_steps = d.get("executed_grid_steps_json") or "[]"
+            try:
+                d["executed_grid_steps"] = [int(x) for x in json.loads(raw_steps)]
+            except Exception:
+                d["executed_grid_steps"] = []
+            d["initial_quantity"] = float(d.get("initial_quantity") or d["quantity"])
+            d["realized_partial_pnl_usdt"] = float(d.get("realized_partial_pnl_usdt") or 0.0)
+            out.append(d)
+        return out
 
     def save_pair_locks(self, locks: List[Dict]) -> None:
         with self.conn:

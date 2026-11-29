@@ -54,9 +54,31 @@ async function bootstrap() {
 
   app.post('/api/v1/auth/login', (req, res) => {
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-    const result = auth.login(passcode);
+    const clientKey = auth.extractClientKey(req);
+    const result = auth.login(passcode, clientKey);
     if (!result.ok) {
-      sendApiError(res, 401, 'INVALID_PASSCODE', result.error ?? 'Passcode operator tidak valid.');
+      if (result.rateLimited) {
+        if (result.retryAfterSec) {
+          res.setHeader('Retry-After', String(result.retryAfterSec));
+        }
+        sendApiError(
+          res,
+          429,
+          'RATE_LIMITED',
+          result.error ?? 'Terlalu banyak percobaan login gagal.',
+          { retryAfterSec: result.retryAfterSec ?? 900 }
+        );
+        return;
+      }
+      sendApiError(
+        res,
+        401,
+        'INVALID_PASSCODE',
+        result.error ?? 'Passcode operator tidak valid.',
+        result.remainingAttempts !== undefined
+          ? { remainingAttempts: result.remainingAttempts }
+          : undefined
+      );
       return;
     }
     res.json({ token: result.token });
@@ -150,6 +172,43 @@ async function bootstrap() {
       return;
     }
     res.json({ config: result.config });
+  });
+
+  app.put('/api/v1/config/symbol-override/:symbol', auth.requireOperator, (req, res) => {
+    const symbol = String(req.params.symbol ?? '').trim().toUpperCase();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = engine.upsertSymbolOverride(symbol, body);
+    if (!result.ok) {
+      sendApiError(
+        res,
+        400,
+        'VALIDATION_ERROR',
+        result.issues[0]?.message ?? 'Override pair tidak valid.',
+        { issues: result.issues }
+      );
+      return;
+    }
+    res.json({ symbol, config: result.config });
+  });
+
+  app.delete('/api/v1/config/symbol-override/:symbol', auth.requireOperator, (req, res) => {
+    const symbol = String(req.params.symbol ?? '').trim().toUpperCase();
+    const result = engine.deleteSymbolOverride(symbol);
+    if (!result.removed) {
+      sendApiError(res, 404, 'OVERRIDE_NOT_FOUND', `Override untuk '${symbol}' tidak ditemukan.`);
+      return;
+    }
+    res.json({ removed: true, symbol, config: result.config });
+  });
+
+  app.delete('/api/v1/trailing-buy/:symbol', auth.requireOperator, (req, res) => {
+    const symbol = String(req.params.symbol ?? '').trim().toUpperCase();
+    const removed = engine.cancelTrailingBuyWatch(symbol);
+    if (!removed) {
+      sendApiError(res, 404, 'WATCH_NOT_FOUND', `Tidak ada pantauan Trailing Buy aktif untuk '${symbol}'.`);
+      return;
+    }
+    res.json({ canceled: true, symbol });
   });
 
   // --- Protected Pair Lock Endpoints ---
@@ -322,6 +381,11 @@ async function bootstrap() {
   app.post('/api/v1/reconcile', auth.requireOperator, async (_req, res) => {
     const report = await engine.reconcileExchangeState('Operator');
     res.json({ report });
+  });
+
+  app.post('/api/v1/exchange/filters/refresh', auth.requireOperator, async (_req, res) => {
+    const result = await engine.refreshExchangeFilters(true);
+    res.json(result);
   });
 
   // --- Protected Telegram RPC Console Endpoint ---

@@ -54,6 +54,17 @@ export class AuditDatabase {
     if (!cols.some((c) => c.name === 'client_order_id')) {
       this.db.exec('ALTER TABLE trade_audit ADD COLUMN client_order_id TEXT');
     }
+
+    const posCols = this.db.prepare('PRAGMA table_info(active_positions)').all() as Array<{ name: string }>;
+    if (!posCols.some((c) => c.name === 'initial_quantity')) {
+      this.db.exec('ALTER TABLE active_positions ADD COLUMN initial_quantity REAL');
+    }
+    if (!posCols.some((c) => c.name === 'executed_grid_steps_json')) {
+      this.db.exec("ALTER TABLE active_positions ADD COLUMN executed_grid_steps_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!posCols.some((c) => c.name === 'realized_partial_pnl_usdt')) {
+      this.db.exec('ALTER TABLE active_positions ADD COLUMN realized_partial_pnl_usdt REAL NOT NULL DEFAULT 0');
+    }
   }
 
   public recordTrade(record: TradeAuditRecord): void {
@@ -101,24 +112,36 @@ export class AuditDatabase {
   public savePosition(pos: ActivePosition): void {
     const stmt = this.db.prepare(`
       INSERT INTO active_positions (
-        id, symbol, entry_price, current_price, quantity, quote_spent,
+        id, symbol, entry_price, current_price, quantity, initial_quantity, quote_spent,
         highest_price, trailing_stop_price, take_profit_price, take_profit_order_id,
+        executed_grid_steps_json, realized_partial_pnl_usdt,
         unrealized_pnl_usdt, unrealized_pnl_pct, opened_at
       ) VALUES (
-        @id, @symbol, @entryPrice, @currentPrice, @quantity, @quoteSpent,
+        @id, @symbol, @entryPrice, @currentPrice, @quantity, @initialQuantity, @quoteSpent,
         @highestPrice, @trailingStopPrice, @takeProfitPrice, @takeProfitOrderId,
+        @executedGridStepsJson, @realizedPartialPnlUsdt,
         @unrealizedPnlUsdt, @unrealizedPnlPct, @openedAt
       )
       ON CONFLICT(symbol) DO UPDATE SET
         current_price = excluded.current_price,
+        quantity = excluded.quantity,
+        initial_quantity = excluded.initial_quantity,
+        quote_spent = excluded.quote_spent,
         highest_price = excluded.highest_price,
         trailing_stop_price = excluded.trailing_stop_price,
         take_profit_price = excluded.take_profit_price,
         take_profit_order_id = excluded.take_profit_order_id,
+        executed_grid_steps_json = excluded.executed_grid_steps_json,
+        realized_partial_pnl_usdt = excluded.realized_partial_pnl_usdt,
         unrealized_pnl_usdt = excluded.unrealized_pnl_usdt,
         unrealized_pnl_pct = excluded.unrealized_pnl_pct
     `);
-    stmt.run(pos);
+    stmt.run({
+      ...pos,
+      initialQuantity: pos.initialQuantity ?? pos.quantity,
+      executedGridStepsJson: JSON.stringify(pos.executedGridSteps ?? []),
+      realizedPartialPnlUsdt: pos.realizedPartialPnlUsdt ?? 0,
+    });
   }
 
   public deletePosition(symbol: string): void {
@@ -126,19 +149,39 @@ export class AuditDatabase {
   }
 
   public loadPositions(): ActivePosition[] {
-    return this.db
+    const rows = this.db
       .prepare(`
         SELECT id, symbol, entry_price as entryPrice, current_price as currentPrice,
-               quantity, quote_spent as quoteSpent, highest_price as highestPrice,
+               quantity, initial_quantity as initialQuantity, quote_spent as quoteSpent,
+               highest_price as highestPrice,
                trailing_stop_price as trailingStopPrice, take_profit_price as takeProfitPrice,
                take_profit_order_id as takeProfitOrderId,
+               executed_grid_steps_json as executedGridStepsJson,
+               realized_partial_pnl_usdt as realizedPartialPnlUsdt,
                unrealized_pnl_usdt as unrealizedPnlUsdt,
                unrealized_pnl_pct as unrealizedPnlPct,
                opened_at as openedAt
         FROM active_positions
         ORDER BY opened_at DESC
       `)
-      .all() as ActivePosition[];
+      .all() as Array<ActivePosition & { executedGridStepsJson?: string }>;
+
+    return rows.map((row) => {
+      let executedGridSteps: number[] = [];
+      try {
+        const parsed = JSON.parse(row.executedGridStepsJson ?? '[]');
+        if (Array.isArray(parsed)) executedGridSteps = parsed.map((n) => Number(n)).filter(Number.isFinite);
+      } catch {
+        executedGridSteps = [];
+      }
+      const { executedGridStepsJson: _ignored, ...rest } = row;
+      return {
+        ...rest,
+        initialQuantity: rest.initialQuantity ?? rest.quantity,
+        executedGridSteps,
+        realizedPartialPnlUsdt: rest.realizedPartialPnlUsdt ?? 0,
+      };
+    });
   }
 
   public getMeta(key: string): string | null {

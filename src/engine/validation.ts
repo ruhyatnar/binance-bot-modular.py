@@ -1,4 +1,5 @@
 import type { BotConfig, ValidationIssue } from '../types/trading';
+import { validateGridSellSteps, validateSymbolOverride } from './executionStrategies';
 
 const SYMBOL_REGEX = /^[A-Z0-9]{2,12}USDT$/;
 
@@ -156,6 +157,55 @@ export function validateBotConfig(cfg: Partial<BotConfig>): ValidationIssue[] {
   }
   if (cfg.feeRatePct !== undefined) {
     checkRange(issues, 'feeRatePct', cfg.feeRatePct, 0, 0.5, 'Fee Spot (%)');
+  }
+  if (cfg.apiWeightLimitPct !== undefined) {
+    checkRange(issues, 'apiWeightLimitPct', cfg.apiWeightLimitPct, 20, 95, 'Batas API Weight (%)', true);
+  }
+  if (cfg.postConfirmCooldownSec !== undefined) {
+    checkRange(
+      issues,
+      'postConfirmCooldownSec',
+      cfg.postConfirmCooldownSec,
+      0,
+      60,
+      'Jeda sinkronisasi pasca-order (detik)',
+      true
+    );
+  }
+  if (cfg.trailingBuyReboundPct !== undefined) {
+    checkRange(
+      issues,
+      'trailingBuyReboundPct',
+      cfg.trailingBuyReboundPct,
+      0.1,
+      5,
+      'Rebound Trailing Buy (%)'
+    );
+  }
+  if (cfg.trailingBuyTimeoutSec !== undefined) {
+    checkRange(
+      issues,
+      'trailingBuyTimeoutSec',
+      cfg.trailingBuyTimeoutSec,
+      10,
+      900,
+      'Timeout Trailing Buy (detik)',
+      true
+    );
+  }
+  if (cfg.gridSellSteps !== undefined) {
+    issues.push(...validateGridSellSteps(cfg.gridSellSteps));
+  }
+  if (cfg.symbolOverrides !== undefined) {
+    if (typeof cfg.symbolOverrides !== 'object' || cfg.symbolOverrides === null || Array.isArray(cfg.symbolOverrides)) {
+      issues.push({ field: 'symbolOverrides', message: 'Override per-pair harus berupa objek peta simbol.' });
+    } else {
+      for (const [sym, ov] of Object.entries(cfg.symbolOverrides)) {
+        if (ov && typeof ov === 'object') {
+          issues.push(...validateSymbolOverride(sym, ov, cfg));
+        }
+      }
+    }
   }
 
   if (cfg.executionMode !== undefined) {

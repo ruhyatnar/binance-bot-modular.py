@@ -19,6 +19,10 @@ def format_prometheus_metrics(
     """
     analytics = snapshot.get("analytics") or {}
     protections = snapshot.get("protections") or {}
+    hardening = snapshot.get("hardening") or {}
+    api_w = hardening.get("api_weight") or {}
+    ex_flt = hardening.get("exchange_filters") or {}
+    err_stats = hardening.get("error_stats") or {}
     locks = protections.get("active_locks") or []
     pf = float(analytics.get("profit_factor") or 0.0)
     win_rate = float(analytics.get("win_rate_pct") or 0.0)
@@ -67,6 +71,21 @@ def format_prometheus_metrics(
         "# HELP binance_bot_profit_factor Ratio of gross profit to gross loss.",
         "# TYPE binance_bot_profit_factor gauge",
         f"binance_bot_profit_factor {pf:.4f}",
+        "# HELP binance_bot_api_weight_used_1m Binance 1-minute API weight usage.",
+        "# TYPE binance_bot_api_weight_used_1m gauge",
+        f"binance_bot_api_weight_used_1m {int(api_w.get('used_weight_1m', 0))}",
+        "# HELP binance_bot_api_weight_throttled Indicates whether new entries are paused by API weight guard.",
+        "# TYPE binance_bot_api_weight_throttled gauge",
+        f"binance_bot_api_weight_throttled {1 if api_w.get('throttled') else 0}",
+        "# HELP binance_bot_exchange_filters_cached Number of cached exchangeInfo symbol filters.",
+        "# TYPE binance_bot_exchange_filters_cached gauge",
+        f"binance_bot_exchange_filters_cached {int(ex_flt.get('cached_symbols_count', 0))}",
+        "# HELP binance_bot_transient_errors_total Total transient exchange/network errors suppressed.",
+        "# TYPE binance_bot_transient_errors_total counter",
+        f"binance_bot_transient_errors_total {int(err_stats.get('transient_count', 0))}",
+        "# HELP binance_bot_fatal_errors_total Total fatal exchange errors escalated.",
+        "# TYPE binance_bot_fatal_errors_total counter",
+        f"binance_bot_fatal_errors_total {int(err_stats.get('fatal_count', 0))}",
         "# HELP binance_bot_ws_clients Connected WebUI WebSocket clients.",
         "# TYPE binance_bot_ws_clients gauge",
         f"binance_bot_ws_clients {max(0, int(ws_clients))}",

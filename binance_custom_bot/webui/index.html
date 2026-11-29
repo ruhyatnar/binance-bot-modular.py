@@ -54,6 +54,11 @@
     .logs { height: 220px; overflow-y: auto; font-size: 11px; background: var(--bg); padding: 10px; border-radius: 6px; border: 1px solid var(--border); white-space: pre-wrap; }
     .banner { padding: 8px 12px; border-radius: 6px; font-size: 12px; margin-bottom: 10px; background: var(--bg); border: 1px solid var(--border); color: var(--muted); }
     .svg-box { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px; margin-top: 10px; }
+    .progress-track { height: 6px; background: var(--border); border-radius: 999px; overflow: hidden; margin-top: 8px; }
+    .progress-fill { height: 100%; width: 0%; background: var(--green); transition: width 0.25s ease; }
+    .kpi-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 6px; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
   </style>
 </head>
 <body>
@@ -65,7 +70,7 @@
     <div id="auth-bar" class="row">
       <a class="btn-link mono" href="/metrics" target="_blank" rel="noreferrer">/metrics</a>
       <input id="passcode-input" type="password" placeholder="Operator Passcode" />
-      <button class="btn-primary" onclick="loginOperator()">Masuk</button>
+      <button id="btn-login" class="btn-primary" onclick="loginOperator()">Masuk</button>
     </div>
   </header>
 
@@ -114,6 +119,113 @@
           </select>
           <button onclick="applyStrategyMode()">Terapkan Strategi</button>
         </div>
+      </div>
+    </section>
+
+    <!-- Exchange Hardening & API Weight Guard (Phase 4) -->
+    <section class="panel col-12">
+      <h3>
+        <span>Exchange Hardening &amp; API Weight Guard</span>
+        <button id="btn-refresh-filters" onclick="refreshExchangeFilters()">Segarkan Filter Exchange</button>
+      </h3>
+      <div class="kpi-grid mono" style="margin-bottom: 10px;">
+        <div class="kpi">
+          <div class="kpi-head">
+            <span class="kpi-label">API Weight Guard (1m)</span>
+            <span id="hardening-weight-badge" class="pos" style="font-size:11px;">AMAN</span>
+          </div>
+          <div id="hardening-weight-val" class="kpi-val">0 / 6000 (0.0%)</div>
+          <div class="progress-track"><div id="hardening-weight-bar" class="progress-fill"></div></div>
+          <div id="hardening-weight-sub" class="kpi-sub">Ambang tahan entry: 80% · Header x-mbx-used-weight-1m</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-head">
+            <span class="kpi-label">Filter exchangeInfo</span>
+            <span id="hardening-filter-source" class="warn" style="font-size:11px;">FALLBACK</span>
+          </div>
+          <div id="hardening-filter-count" class="kpi-val">0 Pair Ter-cache</div>
+          <div id="hardening-filter-sub" class="kpi-sub">TTL 60 menit · Menunggu sinkronisasi</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-head">
+            <span class="kpi-label">Mutex Queue &amp; Error Guard</span>
+            <span id="hardening-cooldown-badge" class="meta" style="font-size:11px;">Jeda 5d</span>
+          </div>
+          <div id="hardening-error-counts" class="kpi-val" style="font-size:14px;">Transient: 0 · Fatal: 0</div>
+          <div id="hardening-queue-sub" class="kpi-sub">Antrean per-pair serial aktif · Belum ada error eksekusi.</div>
+        </div>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Pair Aktif</th>
+              <th class="num">PRICE_FILTER (tickSize)</th>
+              <th class="num">LOT_SIZE (stepSize)</th>
+              <th class="num">NOTIONAL (min USDT)</th>
+            </tr>
+          </thead>
+          <tbody id="hardening-filters-body" class="mono">
+            <tr><td colspan="4" class="meta">Masuk sebagai operator untuk memuat filter presisi exchange.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Advanced Execution Strategies: Trailing Buy, Grid TP & Per-Symbol Overrides (Phase 5) -->
+    <section class="panel col-12">
+      <h3>
+        <span>Strategi Eksekusi Lanjutan: Trailing Buy, Grid Take-Profit &amp; Override Per-Pair</span>
+        <span id="phase5-summary" class="meta mono">Trailing Buy: OFF · Grid TP: OFF</span>
+      </h3>
+      <div class="kpi-grid mono" style="margin-bottom: 12px;">
+        <div class="kpi">
+          <div class="kpi-head">
+            <span class="kpi-label">Trailing Buy Watchlist</span>
+            <span id="tb-status-badge" class="meta" style="font-size:11px;">OFF</span>
+          </div>
+          <div id="tb-watches-list" style="display:grid;gap:6px;margin-top:8px;font-size:12px;">
+            <div class="meta">Belum ada pair dalam pantauan rebound.</div>
+          </div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-head">
+            <span class="kpi-label">Tangga Multi-Step Grid TP</span>
+            <span id="grid-status-badge" class="meta" style="font-size:11px;">OFF</span>
+          </div>
+          <div id="grid-steps-list" style="display:grid;gap:6px;margin-top:8px;font-size:12px;">
+            <div class="meta">Menunggu snapshot konfigurasi Grid TP...</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="row" style="margin-bottom: 8px;">
+        <input id="ov-symbol" type="text" value="SOLUSDT" placeholder="Pair (mis. SOLUSDT)" style="width:110px;" />
+        <input id="ov-quote" type="number" placeholder="Order USDT" min="10" max="10000" style="width:105px;" />
+        <input id="ov-tp" type="number" step="0.1" placeholder="TP %" min="0.5" max="50" style="width:85px;" />
+        <input id="ov-sl" type="number" step="0.1" placeholder="TSL %" min="0.2" max="20" style="width:85px;" />
+        <input id="ov-rsi" type="number" placeholder="Max RSI" min="50" max="95" style="width:90px;" />
+        <label class="meta row" style="gap:4px;"><input id="ov-tb" type="checkbox" /> Trailing Buy</label>
+        <label class="meta row" style="gap:4px;"><input id="ov-grid" type="checkbox" /> Grid TP</label>
+        <button class="btn-primary" onclick="saveSymbolOverride()">Simpan Override</button>
+      </div>
+
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Pair</th>
+              <th class="num">Order USDT</th>
+              <th class="num">TP / TSL</th>
+              <th class="num">Max RSI</th>
+              <th>Mode Lanjutan</th>
+              <th class="num">Aksi</th>
+            </tr>
+          </thead>
+          <tbody id="overrides-table-body" class="mono">
+            <tr><td colspan="6" class="meta">Belum ada override per-pair — semua pair memakai konfigurasi global.</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
 

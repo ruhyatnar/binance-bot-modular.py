@@ -13,6 +13,7 @@ import {
 import type { BotConfig, CandlePoint } from '../types/trading';
 
 import { DEFAULT_PROTECTIONS_CONFIG } from './protections';
+import { DEFAULT_GRID_SELL_STEPS } from './executionStrategies';
 
 const baseConfig: BotConfig = {
   symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'],
@@ -34,6 +35,14 @@ const baseConfig: BotConfig = {
   cooldownSeconds: 180,
   feeRatePct: 0.1,
   executionMode: 'PAPER',
+  apiWeightLimitPct: 80,
+  postConfirmCooldownSec: 5,
+  trailingBuyEnabled: false,
+  trailingBuyReboundPct: 0.35,
+  trailingBuyTimeoutSec: 120,
+  gridTakeProfitEnabled: false,
+  gridSellSteps: DEFAULT_GRID_SELL_STEPS,
+  symbolOverrides: {},
   protections: DEFAULT_PROTECTIONS_CONFIG,
 };
 

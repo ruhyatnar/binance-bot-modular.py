@@ -1,30 +1,39 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Lock, Shield, Unlock } from 'lucide-react';
+import { Gauge, Layers, Lock, RefreshCw, Shield, Sliders, Trash2, Unlock, X } from 'lucide-react';
 import type {
   ActivePosition,
   BotConfig,
+  ExchangeHardeningSnapshot,
   ProtectionsSnapshot,
+  SymbolConfigOverride,
   TradeAuditRecord,
   TrackedOrder,
+  TrailingBuyWatch,
   ValidationIssue,
 } from '../types/trading';
 
 interface OrdersRiskViewProps {
   config: BotConfig;
   protections: ProtectionsSnapshot;
+  hardening: ExchangeHardeningSnapshot;
   dailyDrawdownPct: number;
   inFlightNotionalUsdt: number;
   binanceCredentialsConfigured: boolean;
   activePositions: ActivePosition[];
+  trailingBuyWatches: TrailingBuyWatch[];
   trackedOrders: TrackedOrder[];
   tradeHistory: TradeAuditRecord[];
   serverTime: number;
   authenticated: boolean;
   onSaveConfig: (next: Partial<BotConfig>) => Promise<void>;
+  onSaveSymbolOverride: (symbol: string, override: SymbolConfigOverride) => Promise<void>;
+  onDeleteSymbolOverride: (symbol: string) => Promise<void>;
+  onCancelTrailingBuy: (symbol: string) => Promise<void>;
   onLockPair: (symbol: string, durationMinutes: number, reason: string) => Promise<void>;
   onUnlockPair: (id: string) => Promise<void>;
   onCancelOrder: (orderId: number) => Promise<void>;
   onForceSell: (symbol: string) => Promise<void>;
+  onRefreshExchangeFilters: () => Promise<void>;
   onRequestUnlock: () => void;
 }
 
@@ -35,24 +44,31 @@ interface StructuredApiError extends Error {
 export function OrdersRiskView({
   config,
   protections,
+  hardening,
   dailyDrawdownPct,
   inFlightNotionalUsdt,
   binanceCredentialsConfigured,
   activePositions,
+  trailingBuyWatches,
   trackedOrders,
   tradeHistory,
   serverTime,
   authenticated,
   onSaveConfig,
+  onSaveSymbolOverride,
+  onDeleteSymbolOverride,
+  onCancelTrailingBuy,
   onLockPair,
   onUnlockPair,
   onCancelOrder,
   onForceSell,
+  onRefreshExchangeFilters,
   onRequestUnlock,
 }: OrdersRiskViewProps) {
   const [form, setForm] = useState<BotConfig>(config);
   const [blacklistText, setBlacklistText] = useState<string>(config.pairBlacklist.join(', '));
   const [saving, setSaving] = useState(false);
+  const [refreshingFilters, setRefreshingFilters] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
   const [fieldIssues, setFieldIssues] = useState<ValidationIssue[]>([]);
 
@@ -61,6 +77,16 @@ export function OrdersRiskView({
   const [lockDuration, setLockDuration] = useState<number>(30);
   const [lockReason, setLockReason] = useState<string>('');
   const [locking, setLocking] = useState(false);
+
+  // Per-symbol override form state
+  const [ovSymbol, setOvSymbol] = useState<string>(config.symbols[0] ?? 'BTCUSDT');
+  const [ovQuote, setOvQuote] = useState<string>('');
+  const [ovTp, setOvTp] = useState<string>('');
+  const [ovTsl, setOvTsl] = useState<string>('');
+  const [ovGain, setOvGain] = useState<string>('');
+  const [ovTrailingBuy, setOvTrailingBuy] = useState<'INHERIT' | 'ON' | 'OFF'>('INHERIT');
+  const [ovGridTp, setOvGridTp] = useState<'INHERIT' | 'ON' | 'OFF'>('INHERIT');
+  const [savingOverride, setSavingOverride] = useState(false);
 
   useEffect(() => {
     setForm(config);
@@ -121,8 +147,492 @@ export function OrdersRiskView({
     }
   };
 
+  const handleRefreshFilters = async () => {
+    if (!authenticated) {
+      onRequestUnlock();
+      return;
+    }
+    setRefreshingFilters(true);
+    try {
+      await onRefreshExchangeFilters();
+    } finally {
+      setRefreshingFilters(false);
+    }
+  };
+
+  const handleSaveOverride = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!authenticated) {
+      onRequestUnlock();
+      return;
+    }
+    const payload: SymbolConfigOverride = {};
+    if (ovQuote.trim() !== '') payload.quoteOrderUsdt = Number(ovQuote);
+    if (ovTp.trim() !== '') payload.takeProfitPct = Number(ovTp);
+    if (ovTsl.trim() !== '') payload.trailingStopPct = Number(ovTsl);
+    if (ovGain.trim() !== '') payload.gainThresholdPct = Number(ovGain);
+    if (ovTrailingBuy !== 'INHERIT') payload.trailingBuyEnabled = ovTrailingBuy === 'ON';
+    if (ovGridTp !== 'INHERIT') payload.gridTakeProfitEnabled = ovGridTp === 'ON';
+
+    setSavingOverride(true);
+    try {
+      await onSaveSymbolOverride(ovSymbol, payload);
+      setOvQuote('');
+      setOvTp('');
+      setOvTsl('');
+      setOvGain('');
+      setOvTrailingBuy('INHERIT');
+      setOvGridTp('INHERIT');
+    } finally {
+      setSavingOverride(false);
+    }
+  };
+
+  const overrideEntries = Object.entries(config.symbolOverrides ?? {});
+
   return (
     <div className="space-y-6">
+      {/* Exchange Hardening, API Weight Guard & Concurrency Queue */}
+      <section
+        aria-label="Exchange Hardening dan API Guard"
+        className="bg-[#131822] border border-[#1E2634] rounded-lg overflow-hidden"
+      >
+        <div className="px-5 py-3.5 border-b border-[#1E2634] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Gauge className="w-4 h-4 text-[#F0B90B] shrink-0" />
+            <div>
+              <h2 className="text-sm font-semibold text-[#E6EDF3]">
+                Exchange Hardening & API Weight Guard
+              </h2>
+              <p className="text-xs text-[#8B949E] mt-0.5">
+                Cache filter dinamis <span className="font-mono-num text-[#CBD5E1]">exchangeInfo</span>, proteksi rate-limit Binance, antrean mutex per-pair & klasifikasi error.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleRefreshFilters()}
+            disabled={refreshingFilters}
+            className="px-3 py-1.5 text-xs font-medium rounded border border-[#232C3B] text-[#CBD5E1] hover:border-[#F0B90B] hover:text-[#F0B90B] transition-colors inline-flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshingFilters ? 'animate-spin' : ''}`} />
+            {refreshingFilters ? 'Menyegarkan...' : 'Segarkan Filter Exchange'}
+          </button>
+        </div>
+
+        <div className="p-5 space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {/* API Weight Guard Card */}
+            <div
+              className={`p-3.5 rounded border ${
+                hardening.apiWeight.throttled
+                  ? 'bg-[#261417] border-[#DC2626]/50'
+                  : 'bg-[#0B0E14] border-[#1E2634]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#E6EDF3]">API Weight Guard (1m)</span>
+                <span
+                  className={`text-[11px] font-mono-num ${
+                    hardening.apiWeight.throttled ? 'text-[#FCA5A5]' : 'text-[#4ADE80]'
+                  }`}
+                >
+                  {hardening.apiWeight.throttled ? 'TERTAHAN' : 'AMAN'}
+                </span>
+              </div>
+              <p className="text-sm font-semibold font-mono-num text-[#E6EDF3] mt-1.5">
+                {hardening.apiWeight.usedWeight1m} / {hardening.apiWeight.maxWeight1m}{' '}
+                <span className="text-xs font-normal text-[#8B949E]">
+                  ({hardening.apiWeight.utilizationPct.toFixed(1)}%)
+                </span>
+              </p>
+              <div className="mt-2 h-1.5 w-full bg-[#1E2634] rounded overflow-hidden">
+                <div
+                  className={`h-full transition-all ${
+                    hardening.apiWeight.throttled
+                      ? 'bg-[#DC2626]'
+                      : hardening.apiWeight.utilizationPct >= hardening.apiWeight.limitPct * 0.75
+                        ? 'bg-[#F59E0B]'
+                        : 'bg-[#4ADE80]'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(2, hardening.apiWeight.utilizationPct))}%` }}
+                />
+              </div>
+              <p className="text-[11px] text-[#8B949E] mt-1.5 font-mono-num">
+                Ambang tahan entry: {hardening.apiWeight.limitPct}% · Header x-mbx-used-weight-1m
+              </p>
+            </div>
+
+            {/* ExchangeInfo Filter Cache Card */}
+            <div className="p-3.5 rounded border bg-[#0B0E14] border-[#1E2634]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#E6EDF3]">Filter exchangeInfo</span>
+                <span
+                  className={`text-[11px] font-mono-num ${
+                    hardening.exchangeFilters.source === 'BINANCE_EXCHANGE_INFO'
+                      ? 'text-[#4ADE80]'
+                      : 'text-[#F59E0B]'
+                  }`}
+                >
+                  {hardening.exchangeFilters.source === 'BINANCE_EXCHANGE_INFO' ? 'LIVE CACHE' : 'FALLBACK'}
+                </span>
+              </div>
+              <p className="text-sm font-semibold font-mono-num text-[#E6EDF3] mt-1.5">
+                {hardening.exchangeFilters.cachedSymbolsCount} Pair Ter-cache
+              </p>
+              <p className="text-[11px] text-[#8B949E] mt-1.5 leading-relaxed">
+                TTL {Math.round(hardening.exchangeFilters.ttlSec / 60)} menit · Pembaruan:{' '}
+                <span className="font-mono-num text-[#CBD5E1]">
+                  {hardening.exchangeFilters.lastRefreshedAt
+                    ? new Date(hardening.exchangeFilters.lastRefreshedAt).toLocaleTimeString('id-ID')
+                    : 'Default lokal'}
+                </span>
+              </p>
+            </div>
+
+            {/* Per-Symbol Mutex & Error Classifier Card */}
+            <div className="p-3.5 rounded border bg-[#0B0E14] border-[#1E2634]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#E6EDF3]">Mutex Queue & Error Guard</span>
+                <span className="text-[11px] font-mono-num text-[#CBD5E1]">
+                  Jeda {hardening.concurrency.postConfirmCooldownSec}d
+                </span>
+              </div>
+              <div className="mt-1.5 flex items-center gap-4 text-xs font-mono-num">
+                <span className="text-[#F59E0B]">
+                  Transient: {hardening.errorStats.transientCount}
+                </span>
+                <span className={hardening.errorStats.fatalCount > 0 ? 'text-[#FCA5A5]' : 'text-[#8B949E]'}>
+                  Fatal: {hardening.errorStats.fatalCount}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#8B949E] mt-1.5 truncate">
+                {hardening.concurrency.activeConfirmCooldowns.length > 0
+                  ? `Cooldown pasca-order: ${hardening.concurrency.activeConfirmCooldowns
+                      .map((c) => `${c.symbol} (${c.remainingSec}d)`)
+                      .join(', ')}`
+                  : hardening.errorStats.lastErrorCode
+                    ? `Terakhir [${hardening.errorStats.lastErrorSeverity}/${hardening.errorStats.lastErrorCode}]: ${hardening.errorStats.lastErrorMessage}`
+                    : 'Antrean per-pair serial aktif · Belum ada error eksekusi.'}
+              </p>
+            </div>
+          </div>
+
+          {/* Active Symbol Precision Matrix */}
+          {hardening.exchangeFilters.activeFilters.length > 0 && (
+            <div className="overflow-x-auto border border-[#1E2634] rounded">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[#1E2634] bg-[#0B0E14] text-[11px] text-[#8B949E]">
+                    <th className="py-2 px-3 font-medium">Pair Aktif</th>
+                    <th className="py-2 px-3 font-medium text-right">PRICE_FILTER (tickSize)</th>
+                    <th className="py-2 px-3 font-medium text-right">LOT_SIZE (stepSize)</th>
+                    <th className="py-2 px-3 font-medium text-right">NOTIONAL (min USDT)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1E2634] text-xs font-mono-num">
+                  {hardening.exchangeFilters.activeFilters.map((f) => (
+                    <tr key={f.symbol} className="hover:bg-[#171E2B]">
+                      <td className="py-1.5 px-3 font-sans font-semibold text-[#E6EDF3]">{f.symbol}</td>
+                      <td className="py-1.5 px-3 text-right text-[#CBD5E1]">{f.tickSize}</td>
+                      <td className="py-1.5 px-3 text-right text-[#CBD5E1]">{f.stepSize}</td>
+                      <td className="py-1.5 px-3 text-right text-[#4ADE80]">{f.minNotional} USDT</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Phase 5: Trailing Buy, Multi-Step Grid Take-Profit & Per-Symbol Overrides */}
+      <section
+        aria-label="Strategi Eksekusi Lanjutan dan Override Per-Pair"
+        className="bg-[#131822] border border-[#1E2634] rounded-lg overflow-hidden"
+      >
+        <div className="px-5 py-3.5 border-b border-[#1E2634] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Layers className="w-4 h-4 text-[#F0B90B] shrink-0" />
+            <div>
+              <h2 className="text-sm font-semibold text-[#E6EDF3]">
+                Strategi Eksekusi Lanjutan: Trailing Buy, Grid Take-Profit &amp; Override Per-Pair
+              </h2>
+              <p className="text-xs text-[#8B949E] mt-0.5">
+                Konfirmasi rebound saat entry, penjualan parsial bertahap, serta penyesuaian parameter per koin tanpa mengubah default global.
+              </p>
+            </div>
+          </div>
+          <span className="text-xs font-mono-num text-[#8B949E]">
+            {trailingBuyWatches.length} watch · {overrideEntries.length} override
+          </span>
+        </div>
+
+        <div className="p-5 space-y-5">
+          {/* Top 2 operational cards */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Trailing Buy Watchlist Card */}
+            <div className="p-4 rounded border bg-[#0B0E14] border-[#1E2634] space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#E6EDF3]">Trailing Buy (Dip-Chasing Entry)</span>
+                <span
+                  className={`text-[11px] font-mono-num ${
+                    config.trailingBuyEnabled ? 'text-[#4ADE80]' : 'text-[#8B949E]'
+                  }`}
+                >
+                  {config.trailingBuyEnabled
+                    ? `AKTIF · Rebound +${config.trailingBuyReboundPct}% (${config.trailingBuyTimeoutSec}d)`
+                    : 'NONAKTIF (Entry Langsung)'}
+                </span>
+              </div>
+
+              {trailingBuyWatches.length === 0 ? (
+                <p className="text-xs text-[#8B949E]">
+                  Belum ada pair dalam pantauan rebound. Aktifkan Trailing Buy pada konfigurasi global atau override per-pair untuk memantau titik dasar sebelum eksekusi beli.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {trailingBuyWatches.map((w) => {
+                    const remSec = Math.max(0, Math.round((w.expiresAt - serverTime) / 1000));
+                    return (
+                      <div
+                        key={w.symbol}
+                        className="flex items-center justify-between gap-3 px-3 py-2 rounded border border-[#1E2634] bg-[#131822] text-xs font-mono-num"
+                      >
+                        <div>
+                          <div className="font-sans font-semibold text-[#F0B90B]">
+                            {w.symbol}{' '}
+                            <span className="font-mono-num font-normal text-[#8B949E]">
+                              (sisa {remSec}d)
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[#94A3B8] mt-0.5">
+                            Dasar {w.lowestPrice} → Target +{w.reboundPct}%: <span className="text-[#4ADE80]">{w.reboundTargetPrice}</span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void onCancelTrailingBuy(w.symbol)}
+                          aria-label={`Batalkan Trailing Buy ${w.symbol}`}
+                          className="p-1.5 rounded border border-[#2A3446] text-[#94A3B8] hover:border-[#F87171] hover:text-[#F87171] transition-colors"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Multi-Step Grid Take-Profit Ladder Card */}
+            <div className="p-4 rounded border bg-[#0B0E14] border-[#1E2634] space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#E6EDF3]">Multi-Step Take-Profit (Grid Sell)</span>
+                <span
+                  className={`text-[11px] font-mono-num ${
+                    config.gridTakeProfitEnabled ? 'text-[#4ADE80]' : 'text-[#8B949E]'
+                  }`}
+                >
+                  {config.gridTakeProfitEnabled
+                    ? `AKTIF · ${config.gridSellSteps.length} Level Bertahap`
+                    : 'NONAKTIF (Single TP Limit)'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 font-mono-num">
+                {config.gridSellSteps.map((step) => (
+                  <div
+                    key={step.stepIndex}
+                    className="px-3 py-2 rounded border border-[#1E2634] bg-[#131822]"
+                  >
+                    <div className="text-[11px] text-[#8B949E]">Level #{step.stepIndex}</div>
+                    <div className="text-sm font-semibold text-[#4ADE80] mt-0.5">
+                      +{step.targetGainPct}%
+                    </div>
+                    <div className="text-[11px] text-[#CBD5E1] mt-0.5">
+                      Jual {step.sellSharePct}%
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <p className="text-[11px] text-[#8B949E]">
+                Sisa posisi setelah penjualan parsial tetap dijaga oleh Dynamic Trailing Stop-Loss hingga level terakhir terpenuhi.
+              </p>
+            </div>
+          </div>
+
+          {/* Per-Symbol Configuration Override Form */}
+          <div className="pt-3 border-t border-[#1E2634] space-y-3">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#E6EDF3]">
+              <Sliders className="w-3.5 h-3.5 text-[#F0B90B]" />
+              <span>Override Konfigurasi Khusus Per-Pair</span>
+            </div>
+
+            <form
+              onSubmit={handleSaveOverride}
+              className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-8 gap-3 items-end"
+            >
+              <label className="block lg:col-span-1">
+                <span className="text-[11px] text-[#94A3B8]">Pair</span>
+                <select
+                  value={ovSymbol}
+                  onChange={(e) => setOvSymbol(e.target.value)}
+                  aria-label="Pair untuk override"
+                  className="mt-1 w-full px-2.5 py-2 text-xs bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+                >
+                  {config.symbols.map((sym) => (
+                    <option key={sym} value={sym}>
+                      {sym}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block lg:col-span-1">
+                <span className="text-[11px] text-[#94A3B8]">Order (USDT)</span>
+                <input
+                  type="number"
+                  step="10"
+                  min="10"
+                  placeholder={`${config.quoteOrderUsdt}`}
+                  value={ovQuote}
+                  onChange={(e) => setOvQuote(e.target.value)}
+                  aria-label="Override alokasi USDT"
+                  className="mt-1 w-full px-2.5 py-2 text-xs font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none focus:border-[#F0B90B]"
+                />
+              </label>
+
+              <label className="block lg:col-span-1">
+                <span className="text-[11px] text-[#94A3B8]">TP (%)</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  placeholder={`${config.takeProfitPct}`}
+                  value={ovTp}
+                  onChange={(e) => setOvTp(e.target.value)}
+                  aria-label="Override Take-Profit"
+                  className="mt-1 w-full px-2.5 py-2 text-xs font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none focus:border-[#F0B90B]"
+                />
+              </label>
+
+              <label className="block lg:col-span-1">
+                <span className="text-[11px] text-[#94A3B8]">Trail SL (%)</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  placeholder={`${config.trailingStopPct}`}
+                  value={ovTsl}
+                  onChange={(e) => setOvTsl(e.target.value)}
+                  aria-label="Override Trailing Stop-Loss"
+                  className="mt-1 w-full px-2.5 py-2 text-xs font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none focus:border-[#F0B90B]"
+                />
+              </label>
+
+              <label className="block lg:col-span-1">
+                <span className="text-[11px] text-[#94A3B8]">Ambang 5m (%)</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  placeholder={`${config.gainThresholdPct}`}
+                  value={ovGain}
+                  onChange={(e) => setOvGain(e.target.value)}
+                  aria-label="Override ambang 5m"
+                  className="mt-1 w-full px-2.5 py-2 text-xs font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none focus:border-[#F0B90B]"
+                />
+              </label>
+
+              <label className="block lg:col-span-1">
+                <span className="text-[11px] text-[#94A3B8]">Trailing Buy</span>
+                <select
+                  value={ovTrailingBuy}
+                  onChange={(e) => setOvTrailingBuy(e.target.value as 'INHERIT' | 'ON' | 'OFF')}
+                  aria-label="Override Trailing Buy"
+                  className="mt-1 w-full px-2.5 py-2 text-xs bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+                >
+                  <option value="INHERIT">Global</option>
+                  <option value="ON">Aktif</option>
+                  <option value="OFF">Nonaktif</option>
+                </select>
+              </label>
+
+              <label className="block lg:col-span-1">
+                <span className="text-[11px] text-[#94A3B8]">Grid TP</span>
+                <select
+                  value={ovGridTp}
+                  onChange={(e) => setOvGridTp(e.target.value as 'INHERIT' | 'ON' | 'OFF')}
+                  aria-label="Override Grid Take-Profit"
+                  className="mt-1 w-full px-2.5 py-2 text-xs bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+                >
+                  <option value="INHERIT">Global</option>
+                  <option value="ON">Aktif</option>
+                  <option value="OFF">Nonaktif</option>
+                </select>
+              </label>
+
+              <div className="lg:col-span-1">
+                <button
+                  type="submit"
+                  disabled={savingOverride}
+                  className="w-full px-3 py-2 text-xs font-semibold rounded border border-[#F0B90B]/70 text-[#F0B90B] hover:bg-[#F0B90B]/15 transition-colors disabled:opacity-50 whitespace-nowrap"
+                >
+                  {savingOverride ? 'Menyimpan...' : 'Simpan Override'}
+                </button>
+              </div>
+            </form>
+
+            {overrideEntries.length > 0 && (
+              <div className="overflow-x-auto border border-[#1E2634] rounded">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-[#1E2634] bg-[#0B0E14] text-[11px] text-[#8B949E]">
+                      <th className="py-2 px-3 font-medium">Pair</th>
+                      <th className="py-2 px-3 font-medium text-right">Order</th>
+                      <th className="py-2 px-3 font-medium text-right">TP / Trail SL</th>
+                      <th className="py-2 px-3 font-medium text-right">Ambang 5m</th>
+                      <th className="py-2 px-3 font-medium">Mode Lanjutan</th>
+                      <th className="py-2 px-3 font-medium text-right">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1E2634] text-xs font-mono-num">
+                    {overrideEntries.map(([sym, ov]) => (
+                      <tr key={sym} className="hover:bg-[#171E2B]">
+                        <td className="py-2 px-3 font-sans font-semibold text-[#F0B90B]">{sym}</td>
+                        <td className="py-2 px-3 text-right text-[#CBD5E1]">
+                          {ov.quoteOrderUsdt !== undefined ? `${ov.quoteOrderUsdt} USDT` : 'Global'}
+                        </td>
+                        <td className="py-2 px-3 text-right text-[#CBD5E1]">
+                          {ov.takeProfitPct !== undefined ? `+${ov.takeProfitPct}%` : 'Global'} /{' '}
+                          {ov.trailingStopPct !== undefined ? `-${ov.trailingStopPct}%` : 'Global'}
+                        </td>
+                        <td className="py-2 px-3 text-right text-[#CBD5E1]">
+                          {ov.gainThresholdPct !== undefined ? `+${ov.gainThresholdPct}%` : 'Global'}
+                        </td>
+                        <td className="py-2 px-3 font-sans text-[#94A3B8]">
+                          TB: {ov.trailingBuyEnabled === undefined ? 'Global' : ov.trailingBuyEnabled ? 'ON' : 'OFF'} · Grid TP:{' '}
+                          {ov.gridTakeProfitEnabled === undefined ? 'Global' : ov.gridTakeProfitEnabled ? 'ON' : 'OFF'}
+                        </td>
+                        <td className="py-2 px-3 text-right font-sans">
+                          <button
+                            type="button"
+                            onClick={() => void onDeleteSymbolOverride(sym)}
+                            aria-label={`Hapus override ${sym}`}
+                            className="px-2.5 py-1 text-xs rounded border border-[#2A3446] text-[#CBD5E1] hover:border-[#F87171] hover:text-[#F87171] transition-colors inline-flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Hapus
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
       {/* Protection Guards & Pair Locks (Freqtrade Pattern) */}
       <section
         aria-label="Protection Guards dan Pair Locks"
@@ -323,7 +833,14 @@ export function OrdersRiskView({
               <tbody className="divide-y divide-[#1E2634] text-sm font-mono-num">
                 {activePositions.map((pos) => (
                   <tr key={pos.id} className="hover:bg-[#171E2B]">
-                    <td className="py-2.5 px-4 font-sans font-medium text-[#E6EDF3]">{pos.symbol}</td>
+                    <td className="py-2.5 px-4 font-sans font-medium text-[#E6EDF3]">
+                      <div>{pos.symbol}</div>
+                      {pos.executedGridSteps && pos.executedGridSteps.length > 0 && (
+                        <div className="text-[11px] font-mono-num text-[#4ADE80]">
+                          Grid TP: {pos.executedGridSteps.length}/{config.gridSellSteps.length} level
+                        </div>
+                      )}
+                    </td>
                     <td className="py-2.5 px-3 text-right text-[#CBD5E1]">{pos.quantity}</td>
                     <td className="py-2.5 px-3 text-right text-[#CBD5E1]">{pos.entryPrice}</td>
                     <td className="py-2.5 px-3 text-right text-[#E6EDF3]">{pos.currentPrice}</td>
@@ -739,6 +1256,129 @@ export function OrdersRiskView({
             )}
           </label>
 
+          <label className="block">
+            <span className="text-xs text-[#94A3B8]">Batas API Weight (%)</span>
+            <input
+              type="number"
+              min="20"
+              max="95"
+              step="5"
+              value={form.apiWeightLimitPct}
+              onChange={(e) => setForm({ ...form, apiWeightLimitPct: Number(e.target.value) })}
+              className="mt-1 w-full px-3 py-2 text-sm font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+            />
+            {issueFor('apiWeightLimitPct') && (
+              <span className="block text-[11px] text-[#FCA5A5] mt-1">{issueFor('apiWeightLimitPct')}</span>
+            )}
+          </label>
+
+          <label className="block">
+            <span className="text-xs text-[#94A3B8]">Jeda Pasca-Order (detik)</span>
+            <input
+              type="number"
+              min="0"
+              max="60"
+              step="1"
+              value={form.postConfirmCooldownSec}
+              onChange={(e) => setForm({ ...form, postConfirmCooldownSec: Number(e.target.value) })}
+              className="mt-1 w-full px-3 py-2 text-sm font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+            />
+            {issueFor('postConfirmCooldownSec') && (
+              <span className="block text-[11px] text-[#FCA5A5] mt-1">
+                {issueFor('postConfirmCooldownSec')}
+              </span>
+            )}
+          </label>
+
+          <label className="block">
+            <span className="text-xs text-[#94A3B8]">Rebound Trailing Buy (%)</span>
+            <input
+              type="number"
+              min="0.1"
+              max="5"
+              step="0.05"
+              value={form.trailingBuyReboundPct}
+              onChange={(e) => setForm({ ...form, trailingBuyReboundPct: Number(e.target.value) })}
+              className="mt-1 w-full px-3 py-2 text-sm font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+            />
+            {issueFor('trailingBuyReboundPct') && (
+              <span className="block text-[11px] text-[#FCA5A5] mt-1">
+                {issueFor('trailingBuyReboundPct')}
+              </span>
+            )}
+          </label>
+
+          <label className="block">
+            <span className="text-xs text-[#94A3B8]">Timeout Trailing Buy (detik)</span>
+            <input
+              type="number"
+              min="10"
+              max="900"
+              step="10"
+              value={form.trailingBuyTimeoutSec}
+              onChange={(e) => setForm({ ...form, trailingBuyTimeoutSec: Number(e.target.value) })}
+              className="mt-1 w-full px-3 py-2 text-sm font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+            />
+            {issueFor('trailingBuyTimeoutSec') && (
+              <span className="block text-[11px] text-[#FCA5A5] mt-1">
+                {issueFor('trailingBuyTimeoutSec')}
+              </span>
+            )}
+          </label>
+
+          {/* Grid Sell Steps editor when Multi-Step Grid TP is active */}
+          {form.gridTakeProfitEnabled && (
+            <div className="sm:col-span-2 lg:col-span-4 p-3.5 rounded border border-[#1E2634] bg-[#0B0E14] space-y-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-[#E6EDF3]">
+                  Level Multi-Step Grid Take-Profit (Total porsi jual harus 100%)
+                </span>
+                <span className="font-mono-num text-[#94A3B8]">
+                  Total: {form.gridSellSteps.reduce((acc, s) => acc + s.sellSharePct, 0).toFixed(0)}%
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {form.gridSellSteps.map((step, idx) => (
+                  <div key={step.stepIndex} className="grid grid-cols-2 gap-2 p-2.5 rounded border border-[#1E2634] bg-[#131822]">
+                    <label className="block">
+                      <span className="text-[11px] text-[#94A3B8]">Lv #{step.stepIndex} TP (%)</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={step.targetGainPct}
+                        onChange={(e) => {
+                          const nextSteps = form.gridSellSteps.map((s, i) =>
+                            i === idx ? { ...s, targetGainPct: Number(e.target.value) } : s
+                          );
+                          setForm({ ...form, gridSellSteps: nextSteps });
+                        }}
+                        className="mt-1 w-full px-2 py-1.5 text-xs font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-[11px] text-[#94A3B8]">Porsi Jual (%)</span>
+                      <input
+                        type="number"
+                        step="5"
+                        value={step.sellSharePct}
+                        onChange={(e) => {
+                          const nextSteps = form.gridSellSteps.map((s, i) =>
+                            i === idx ? { ...s, sellSharePct: Number(e.target.value) } : s
+                          );
+                          setForm({ ...form, gridSellSteps: nextSteps });
+                        }}
+                        className="mt-1 w-full px-2 py-1.5 text-xs font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+                      />
+                    </label>
+                  </div>
+                ))}
+              </div>
+              {issueFor('gridSellSteps') && (
+                <span className="block text-[11px] text-[#FCA5A5]">{issueFor('gridSellSteps')}</span>
+              )}
+            </div>
+          )}
+
           <div className="sm:col-span-2 lg:col-span-4 flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#1E2634]">
             <div className="flex flex-wrap items-center gap-4">
               <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
@@ -753,7 +1393,25 @@ export function OrdersRiskView({
                   }
                   className="accent-[#F0B90B]"
                 />
-                <span>Aktifkan Protection Guards otomatis</span>
+                <span>Protection Guards</span>
+              </label>
+              <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.trailingBuyEnabled}
+                  onChange={(e) => setForm({ ...form, trailingBuyEnabled: e.target.checked })}
+                  className="accent-[#F0B90B]"
+                />
+                <span>Trailing Buy (Rebound)</span>
+              </label>
+              <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.gridTakeProfitEnabled}
+                  onChange={(e) => setForm({ ...form, gridTakeProfitEnabled: e.target.checked })}
+                  className="accent-[#F0B90B]"
+                />
+                <span>Multi-Step Grid TP</span>
               </label>
               <p
                 role="status"

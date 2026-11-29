@@ -17,6 +17,7 @@ import type {
   ApiErrorEnvelope,
   AuthStatusResponse,
   BotConfig,
+  SymbolConfigOverride,
   SystemSnapshot,
   ValidationIssue,
 } from './types/trading';
@@ -269,6 +270,52 @@ export default function App() {
     }
     await authFetch('/api/v1/config', { method: 'PUT', body: JSON.stringify(next) }, authToken);
     showNotice('ok', 'Konfigurasi strategi, risiko, & proteksi diperbarui.');
+  };
+
+  const handleRefreshExchangeFilters = async () => {
+    await runProtected(async (token) => {
+      const data = await authFetch('/api/v1/exchange/filters/refresh', { method: 'POST' }, token);
+      const updated = Number(data.updated ?? 0);
+      showNotice(
+        'ok',
+        updated > 0
+          ? `Cache filter exchangeInfo diperbarui untuk ${updated} pair.`
+          : 'Filter exchangeInfo diverifikasi (fallback lokal aktif jika API publik dibatasi).'
+      );
+    });
+  };
+
+  const handleSaveSymbolOverride = async (symbol: string, override: SymbolConfigOverride) => {
+    await runProtected(async (token) => {
+      await authFetch(
+        `/api/v1/config/symbol-override/${encodeURIComponent(symbol)}`,
+        { method: 'PUT', body: JSON.stringify(override) },
+        token
+      );
+      showNotice('ok', `Override konfigurasi khusus ${symbol} berhasil disimpan.`);
+    });
+  };
+
+  const handleDeleteSymbolOverride = async (symbol: string) => {
+    await runProtected(async (token) => {
+      await authFetch(
+        `/api/v1/config/symbol-override/${encodeURIComponent(symbol)}`,
+        { method: 'DELETE' },
+        token
+      );
+      showNotice('ok', `Override ${symbol} dihapus (kembali ke pengaturan global).`);
+    });
+  };
+
+  const handleCancelTrailingBuy = async (symbol: string) => {
+    await runProtected(async (token) => {
+      await authFetch(
+        `/api/v1/trailing-buy/${encodeURIComponent(symbol)}`,
+        { method: 'DELETE' },
+        token
+      );
+      showNotice('ok', `Pantauan Trailing Buy untuk ${symbol} dibatalkan.`);
+    });
   };
 
   const handleLockPair = async (symbol: string, durationMinutes: number, reason: string) => {
@@ -736,19 +783,25 @@ export default function App() {
             <OrdersRiskView
               config={snapshot.config}
               protections={snapshot.protections}
+              hardening={snapshot.hardening}
               dailyDrawdownPct={snapshot.dailyDrawdownPct}
               inFlightNotionalUsdt={snapshot.inFlightNotionalUsdt}
               binanceCredentialsConfigured={snapshot.binanceCredentialsConfigured}
               activePositions={snapshot.activePositions}
+              trailingBuyWatches={snapshot.trailingBuyWatches}
               trackedOrders={snapshot.trackedOrders}
               tradeHistory={snapshot.tradeHistory}
               serverTime={snapshot.serverTime}
               authenticated={authenticated}
               onSaveConfig={handleSaveConfig}
+              onSaveSymbolOverride={handleSaveSymbolOverride}
+              onDeleteSymbolOverride={handleDeleteSymbolOverride}
+              onCancelTrailingBuy={handleCancelTrailingBuy}
               onLockPair={handleLockPair}
               onUnlockPair={handleUnlockPair}
               onCancelOrder={handleCancelOrder}
               onForceSell={handleForceSell}
+              onRefreshExchangeFilters={handleRefreshExchangeFilters}
               onRequestUnlock={() => setAuthModalOpen(true)}
             />
           ) : activeTab === 'analytics' ? (

@@ -24,7 +24,27 @@ class SharedSystemState:
         default_factory=lambda: {"global_locked": False, "active_locks": [], "guards": []}
     )
     analytics: Dict[str, Any] = field(default_factory=dict)
+    hardening: Dict[str, Any] = field(
+        default_factory=lambda: {
+            "api_weight": {
+                "used_weight_1m": 0,
+                "max_weight_1m": 6000,
+                "limit_pct": 80.0,
+                "utilization_pct": 0.0,
+                "throttled": False,
+            },
+            "exchange_filters": {"cached_symbols_count": 0, "source": "DEFAULT_FALLBACK"},
+            "error_stats": {"transient_count": 0, "fatal_count": 0},
+        }
+    )
     last_reconciliation: Any = None
+    trailing_buy_enabled: bool = False
+    trailing_buy_rebound_pct: float = 0.35
+    trailing_buy_timeout_sec: int = 120
+    trailing_buy_watches: List[Dict[str, Any]] = field(default_factory=list)
+    grid_take_profit_enabled: bool = False
+    grid_sell_steps: List[Dict[str, Any]] = field(default_factory=list)
+    symbol_overrides: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     recent_logs: List[str] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -75,7 +95,15 @@ class SharedSystemState:
                 "sparklines": {k: list(v) for k, v in self.sparklines.items()},
                 "protections": dict(self.protections),
                 "analytics": dict(self.analytics),
+                "hardening": dict(self.hardening),
                 "last_reconciliation": self.last_reconciliation,
+                "trailing_buy_enabled": self.trailing_buy_enabled,
+                "trailing_buy_rebound_pct": self.trailing_buy_rebound_pct,
+                "trailing_buy_timeout_sec": self.trailing_buy_timeout_sec,
+                "trailing_buy_watches": list(self.trailing_buy_watches),
+                "grid_take_profit_enabled": self.grid_take_profit_enabled,
+                "grid_sell_steps": list(self.grid_sell_steps),
+                "symbol_overrides": {k: dict(v) for k, v in self.symbol_overrides.items()},
                 "logs": list(self.recent_logs),
             }
 

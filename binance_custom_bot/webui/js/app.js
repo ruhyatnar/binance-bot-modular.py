@@ -1,6 +1,7 @@
 let jwtToken = null;
 let ws = null;
 let wsReconnectAttempt = 0;
+let loginCooldownTimer = null;
 
 function nextBackoffMs(attempt) {
   return Math.min(30000, 2000 * Math.pow(2, Math.max(0, attempt)));
@@ -19,6 +20,35 @@ function authHeaders(extra = {}) {
   return jwtToken ? { ...extra, Authorization: `Bearer ${jwtToken}` } : extra;
 }
 
+function startLoginCooldown(seconds) {
+  const btn = document.getElementById('btn-login');
+  if (loginCooldownTimer) {
+    clearInterval(loginCooldownTimer);
+    loginCooldownTimer = null;
+  }
+  let remaining = Math.max(1, Math.ceil(Number(seconds) || 1));
+  const update = () => {
+    if (remaining <= 0) {
+      clearInterval(loginCooldownTimer);
+      loginCooldownTimer = null;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Masuk';
+      }
+      showNotice('Batas waktu login selesai. Silakan coba masuk kembali.');
+      return;
+    }
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = `Tunggu ${remaining}d`;
+    }
+    showNotice(`Terlalu banyak percobaan login gagal. Coba lagi dalam ${remaining} detik.`, true);
+    remaining -= 1;
+  };
+  update();
+  loginCooldownTimer = setInterval(update, 1000);
+}
+
 async function loginOperator() {
   const input = document.getElementById('passcode-input');
   const res = await fetch('/api/v1/auth/login', {
@@ -27,8 +57,30 @@ async function loginOperator() {
     body: JSON.stringify({ passcode: input.value }),
   });
   if (!res.ok) {
-    showNotice('Passcode operator tidak valid.', true);
+    let payload = null;
+    try {
+      payload = await res.json();
+    } catch (_err) {
+      payload = null;
+    }
+    if (res.status === 429) {
+      const retryHeader = Number(res.headers.get('Retry-After') || 0);
+      const retryBody = Number(payload?.error?.details?.retryAfterSec || 0);
+      startLoginCooldown(retryBody || retryHeader || 60);
+      return;
+    }
+    const serverMsg = payload?.error?.message || 'Passcode operator tidak valid.';
+    showNotice(serverMsg, true);
     return;
+  }
+  if (loginCooldownTimer) {
+    clearInterval(loginCooldownTimer);
+    loginCooldownTimer = null;
+  }
+  const btn = document.getElementById('btn-login');
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = 'Masuk';
   }
   const data = await res.json();
   jwtToken = data.token;
@@ -169,6 +221,136 @@ function renderAnalytics(analytics, reconcile) {
   }
 }
 
+function renderHardening(hardening) {
+  if (!hardening) return;
+  const apiW = hardening.api_weight || {};
+  const exFlt = hardening.exchange_filters || {};
+  const errStats = hardening.error_stats || {};
+  const cooldowns = Array.isArray(hardening.active_cooldowns) ? hardening.active_cooldowns : [];
+
+  const used = Number(apiW.used_weight_1m || 0);
+  const maxW = Number(apiW.max_weight_1m || 6000);
+  const limitPct = Number(apiW.limit_pct || 80);
+  const utilPct = Number(apiW.utilization_pct ?? Math.min(100, (used / Math.max(1, maxW)) * 100));
+  const throttled = Boolean(apiW.throttled);
+
+  const badgeEl = document.getElementById('hardening-weight-badge');
+  const valEl = document.getElementById('hardening-weight-val');
+  const barEl = document.getElementById('hardening-weight-bar');
+  const subEl = document.getElementById('hardening-weight-sub');
+  if (badgeEl) {
+    badgeEl.textContent = throttled ? 'DITAHAN' : 'AMAN';
+    badgeEl.className = throttled ? 'neg' : utilPct >= limitPct * 0.75 ? 'warn' : 'pos';
+  }
+  if (valEl) valEl.textContent = `${used} / ${maxW} (${utilPct.toFixed(1)}%)`;
+  if (barEl) {
+    barEl.style.width = `${Math.max(2, Math.min(100, utilPct))}%`;
+    barEl.style.background = throttled ? '#f87171' : utilPct >= limitPct * 0.75 ? '#f0b90b' : '#4ade80';
+  }
+  if (subEl) subEl.textContent = `Ambang tahan entry: ${limitPct}% · Header x-mbx-used-weight-1m`;
+
+  const srcEl = document.getElementById('hardening-filter-source');
+  const cntEl = document.getElementById('hardening-filter-count');
+  const fltSubEl = document.getElementById('hardening-filter-sub');
+  const isLive = exFlt.source === 'BINANCE_EXCHANGE_INFO';
+  if (srcEl) {
+    srcEl.textContent = isLive ? 'LIVE CACHE' : 'FALLBACK';
+    srcEl.className = isLive ? 'pos' : 'warn';
+  }
+  if (cntEl) cntEl.textContent = `${Number(exFlt.cached_symbols_count || 0)} Pair Ter-cache`;
+  if (fltSubEl) {
+    const ttlMin = Math.round(Number(exFlt.ttl_sec || 3600) / 60);
+    const refreshed = exFlt.last_refreshed_at
+      ? new Date(Number(exFlt.last_refreshed_at) * 1000).toLocaleTimeString('id-ID')
+      : 'belum disinkronkan';
+    fltSubEl.textContent = `TTL ${ttlMin} menit · Pembaruan: ${refreshed}`;
+  }
+
+  const cdBadge = document.getElementById('hardening-cooldown-badge');
+  const errEl = document.getElementById('hardening-error-counts');
+  const qSubEl = document.getElementById('hardening-queue-sub');
+  if (cdBadge) cdBadge.textContent = `Jeda ${Number(hardening.post_confirm_cooldown_sec ?? 5)}d`;
+  if (errEl) {
+    const tr = Number(errStats.transient_count || 0);
+    const ft = Number(errStats.fatal_count || 0);
+    errEl.textContent = `Transient: ${tr} · Fatal: ${ft}`;
+    errEl.className = `kpi-val ${ft > 0 ? 'neg' : tr > 0 ? 'warn' : ''}`;
+  }
+  if (qSubEl) {
+    if (cooldowns.length > 0) {
+      const cdText = cooldowns.map((c) => `${c.symbol} (${c.remaining_sec}d)`).join(', ');
+      qSubEl.textContent = `Cooldown aktif: ${cdText}`;
+    } else if (errStats.last_error_code) {
+      qSubEl.textContent = `Error terakhir [${errStats.last_error_code}]: ${errStats.last_error_message || ''}`;
+    } else {
+      qSubEl.textContent = 'Antrean per-pair serial aktif · Belum ada error eksekusi.';
+    }
+  }
+
+  const tbody = document.getElementById('hardening-filters-body');
+  if (tbody) {
+    tbody.textContent = '';
+    const rows = Array.isArray(exFlt.active_filters) ? exFlt.active_filters : [];
+    if (rows.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 4;
+      td.className = 'meta';
+      td.textContent = 'Belum ada filter pair aktif yang dimuat.';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    } else {
+      for (const f of rows) {
+        const tr = document.createElement('tr');
+        const tdSym = document.createElement('td');
+        tdSym.textContent = String(f.symbol || '');
+        const tdTick = document.createElement('td');
+        tdTick.className = 'num';
+        tdTick.textContent = String(f.tickSize ?? '');
+        const tdStep = document.createElement('td');
+        tdStep.className = 'num';
+        tdStep.textContent = String(f.stepSize ?? '');
+        const tdMin = document.createElement('td');
+        tdMin.className = 'num pos';
+        tdMin.textContent = `${f.minNotional ?? 5} USDT`;
+        tr.appendChild(tdSym);
+        tr.appendChild(tdTick);
+        tr.appendChild(tdStep);
+        tr.appendChild(tdMin);
+        tbody.appendChild(tr);
+      }
+    }
+  }
+}
+
+async function refreshExchangeFilters() {
+  if (!jwtToken) return showNotice('Masuk sebagai operator terlebih dahulu.', true);
+  const btn = document.getElementById('btn-refresh-filters');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Menyegarkan...';
+  }
+  try {
+    const res = await fetch('/api/v1/exchange/filters/refresh', {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    if (!res.ok) {
+      showNotice('Gagal menyegarkan filter exchangeInfo.', true);
+      return;
+    }
+    const data = await res.json();
+    const count = Number(data.updated || data.snapshot?.cached_symbols_count || 0);
+    showNotice(`Filter exchangeInfo diperbarui (${count} pair ter-cache).`);
+    await fetchStatusSnapshot();
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Segarkan Filter Exchange';
+    }
+  }
+}
+
 function renderSnapshot(snap) {
   if (!snap) return;
   document.getElementById('val-balance').textContent = `${Number(snap.balance_usdt || 0).toFixed(2)} USDT`;
@@ -187,6 +369,8 @@ function renderSnapshot(snap) {
   document.getElementById('stream-badge').textContent = `User Stream: ${snap.user_data_stream_connected ? 'AKTIF' : 'OFF'} · Uptime ${snap.uptime_sec || 0}s`;
   document.getElementById('status-line').textContent = snap.is_running ? 'Engine AKTIF · WS Terhubung' : 'Engine DIJEDA · WS Terhubung';
 
+  renderHardening(snap.hardening);
+  renderPhase5(snap);
   renderSparklines(snap.sparklines);
   renderProtections(snap.protections);
   renderAnalytics(snap.analytics, snap.last_reconciliation);
@@ -422,4 +606,185 @@ async function downloadAuditCsv() {
   a.download = 'binance_bot_audit_trades.csv';
   a.click();
   URL.revokeObjectURL(url);
+}
+
+function renderPhase5(snap) {
+  const tbEnabled = Boolean(snap.trailing_buy_enabled);
+  const gridEnabled = Boolean(snap.grid_take_profit_enabled);
+  const watches = Array.isArray(snap.trailing_buy_watches) ? snap.trailing_buy_watches : [];
+  const steps = Array.isArray(snap.grid_sell_steps) ? snap.grid_sell_steps : [];
+  const overrides = snap.symbol_overrides && typeof snap.symbol_overrides === 'object' ? snap.symbol_overrides : {};
+
+  const summaryEl = document.getElementById('phase5-summary');
+  if (summaryEl) {
+    summaryEl.textContent = `Trailing Buy: ${tbEnabled ? 'AKTIF' : 'OFF'} · Grid TP: ${gridEnabled ? 'AKTIF' : 'OFF'} · ${Object.keys(overrides).length} Override`;
+  }
+
+  const tbBadge = document.getElementById('tb-status-badge');
+  if (tbBadge) {
+    tbBadge.textContent = tbEnabled ? `AKTIF (${Number(snap.trailing_buy_rebound_pct || 0.35)}%)` : 'OFF';
+    tbBadge.className = tbEnabled ? 'pos' : 'meta';
+  }
+
+  const gridBadge = document.getElementById('grid-status-badge');
+  if (gridBadge) {
+    gridBadge.textContent = gridEnabled ? `AKTIF (${steps.length} Level)` : 'OFF';
+    gridBadge.className = gridEnabled ? 'pos' : 'meta';
+  }
+
+  const watchesEl = document.getElementById('tb-watches-list');
+  if (watchesEl) {
+    watchesEl.textContent = '';
+    if (watches.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'meta';
+      empty.textContent = 'Belum ada pair dalam pantauan rebound.';
+      watchesEl.appendChild(empty);
+    } else {
+      for (const w of watches) {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;background:#131822;border:1px solid #1e2634;border-radius:5px;';
+        const txt = document.createElement('span');
+        txt.textContent = `${w.symbol} · Low ${Number(w.lowest_price).toFixed(4)} -> Target ${Number(w.rebound_target_price).toFixed(4)} (+${w.rebound_pct}%)`;
+        const btn = document.createElement('button');
+        btn.textContent = 'Batal';
+        btn.onclick = () => cancelTrailingBuy(w.symbol);
+        row.appendChild(txt);
+        row.appendChild(btn);
+        watchesEl.appendChild(row);
+      }
+    }
+  }
+
+  const stepsEl = document.getElementById('grid-steps-list');
+  if (stepsEl) {
+    stepsEl.textContent = '';
+    if (steps.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'meta';
+      empty.textContent = 'Belum ada level Grid TP dikonfigurasi.';
+      stepsEl.appendChild(empty);
+    } else {
+      for (const s of steps) {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;justify-content:space-between;padding:4px 8px;background:#131822;border:1px solid #1e2634;border-radius:5px;';
+        const left = document.createElement('span');
+        left.textContent = `Level #${s.step_index}: Target +${Number(s.target_gain_pct).toFixed(1)}%`;
+        const right = document.createElement('span');
+        right.className = 'pos';
+        right.textContent = `Jual ${Number(s.sell_share_pct).toFixed(0)}%`;
+        row.appendChild(left);
+        row.appendChild(right);
+        stepsEl.appendChild(row);
+      }
+    }
+  }
+
+  const ovBody = document.getElementById('overrides-table-body');
+  if (ovBody) {
+    ovBody.textContent = '';
+    const entries = Object.entries(overrides);
+    if (entries.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.className = 'meta';
+      td.textContent = 'Belum ada override per-pair — semua pair memakai konfigurasi global.';
+      tr.appendChild(td);
+      ovBody.appendChild(tr);
+    } else {
+      for (const [sym, ov] of entries) {
+        const tr = document.createElement('tr');
+        const tdSym = document.createElement('td');
+        tdSym.textContent = sym;
+        const tdQuote = document.createElement('td');
+        tdQuote.className = 'num';
+        tdQuote.textContent = ov.quote_order_usdt != null ? `${ov.quote_order_usdt} USDT` : 'Global';
+        const tdTpSl = document.createElement('td');
+        tdTpSl.className = 'num';
+        tdTpSl.textContent = `${ov.take_profit_pct != null ? `${ov.take_profit_pct}%` : 'Global'} / ${ov.trailing_stop_pct != null ? `${ov.trailing_stop_pct}%` : 'Global'}`;
+        const tdRsi = document.createElement('td');
+        tdRsi.className = 'num';
+        tdRsi.textContent = ov.max_rsi_entry != null ? String(ov.max_rsi_entry) : 'Global';
+        const tdFlags = document.createElement('td');
+        const tags = [];
+        if (ov.trailing_buy_enabled === true) tags.push('TrailingBuy');
+        if (ov.grid_take_profit_enabled === true) tags.push('GridTP');
+        tdFlags.textContent = tags.length > 0 ? tags.join(' + ') : 'Global';
+        const tdAct = document.createElement('td');
+        tdAct.className = 'num';
+        const delBtn = document.createElement('button');
+        delBtn.textContent = 'Hapus';
+        delBtn.onclick = () => deleteSymbolOverride(sym);
+        tdAct.appendChild(delBtn);
+
+        tr.appendChild(tdSym);
+        tr.appendChild(tdQuote);
+        tr.appendChild(tdTpSl);
+        tr.appendChild(tdRsi);
+        tr.appendChild(tdFlags);
+        tr.appendChild(tdAct);
+        ovBody.appendChild(tr);
+      }
+    }
+  }
+}
+
+async function saveSymbolOverride() {
+  if (!jwtToken) return showNotice('Masuk sebagai operator terlebih dahulu.', true);
+  const symbol = document.getElementById('ov-symbol').value.trim().toUpperCase();
+  const payload = {};
+  const quoteVal = document.getElementById('ov-quote').value;
+  const tpVal = document.getElementById('ov-tp').value;
+  const slVal = document.getElementById('ov-sl').value;
+  const rsiVal = document.getElementById('ov-rsi').value;
+  if (quoteVal !== '') payload.quoteOrderUsdt = Number(quoteVal);
+  if (tpVal !== '') payload.takeProfitPct = Number(tpVal);
+  if (slVal !== '') payload.trailingStopPct = Number(slVal);
+  if (rsiVal !== '') payload.maxRsiEntry = Number(rsiVal);
+  if (document.getElementById('ov-tb').checked) payload.trailingBuyEnabled = true;
+  if (document.getElementById('ov-grid').checked) payload.gridTakeProfitEnabled = true;
+
+  const res = await fetch(`/api/v1/config/symbol-override/${encodeURIComponent(symbol)}`, {
+    method: 'PUT',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    let errMsg = 'Gagal menyimpan override pair.';
+    try {
+      const data = await res.json();
+      const firstIssue = data?.error?.details?.issues?.[0]?.message;
+      errMsg = firstIssue || data?.error?.message || errMsg;
+    } catch (_err) {
+      // ignore parse failure
+    }
+    return showNotice(errMsg, true);
+  }
+  showNotice(`Override per-pair ${symbol} berhasil disimpan.`);
+  await fetchStatusSnapshot();
+}
+
+async function deleteSymbolOverride(symbol) {
+  if (!jwtToken) return;
+  const res = await fetch(`/api/v1/config/symbol-override/${encodeURIComponent(symbol)}`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  if (res.ok) {
+    showNotice(`Override ${symbol} dihapus (kembali ke global).`);
+    await fetchStatusSnapshot();
+  }
+}
+
+async function cancelTrailingBuy(symbol) {
+  if (!jwtToken) return;
+  const res = await fetch(`/api/v1/trailing-buy/${encodeURIComponent(symbol)}`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  if (res.ok) {
+    showNotice(`Watch Trailing Buy ${symbol} dibatalkan.`);
+    await fetchStatusSnapshot();
+  }
 }

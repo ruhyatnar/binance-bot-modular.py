@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import type { AuditDatabase } from './database';
 import { sendApiError } from './apiError';
+import { LoginRateLimiter } from '../engine/hardening';
 
 const META_KEY_PASSCODE_HASH = 'admin_passcode_hash';
 
@@ -15,9 +16,11 @@ interface JwtPayload {
 export class OperatorAuthService {
   private readonly jwtSecret: Buffer;
   private readonly db: AuditDatabase;
+  private readonly loginLimiter: LoginRateLimiter;
 
-  constructor(db: AuditDatabase) {
+  constructor(db: AuditDatabase, loginLimiter?: LoginRateLimiter) {
     this.db = db;
+    this.loginLimiter = loginLimiter ?? new LoginRateLimiter({ maxAttempts: 5, windowMs: 15 * 60_000, blockDurationMs: 15 * 60_000 });
     const envSecret = process.env.JWT_SECRET?.trim();
     this.jwtSecret = envSecret ? Buffer.from(envSecret, 'utf8') : crypto.randomBytes(32);
   }
@@ -68,10 +71,36 @@ export class OperatorAuthService {
     return { ok: true, token: this.issueToken() };
   }
 
-  public login(passcode: string): { ok: boolean; token?: string; error?: string } {
+  public extractClientKey(req: Request): string {
+    const raw = req.socket?.remoteAddress || req.ip || 'unknown';
+    return String(raw).replace(/^::ffff:/, '').trim() || 'unknown';
+  }
+
+  public login(
+    passcode: string,
+    clientKey = 'local'
+  ): {
+    ok: boolean;
+    token?: string;
+    error?: string;
+    rateLimited?: boolean;
+    retryAfterSec?: number;
+    remainingAttempts?: number;
+  } {
+    const gate = this.loginLimiter.check(clientKey);
+    if (!gate.allowed) {
+      return {
+        ok: false,
+        rateLimited: true,
+        retryAfterSec: gate.retryAfterSec,
+        remainingAttempts: 0,
+        error: `Terlalu banyak percobaan login gagal. Coba lagi dalam ${gate.retryAfterSec} detik.`,
+      };
+    }
+
     const clean = passcode.trim();
     if (!clean) {
-      return { ok: false, error: 'Passcode wajib diisi.' };
+      return { ok: false, error: 'Passcode wajib diisi.', remainingAttempts: gate.remainingAttempts };
     }
 
     const envPass = this.getEnvPasscode();
@@ -79,9 +108,24 @@ export class OperatorAuthService {
       const a = Buffer.from(clean, 'utf8');
       const b = Buffer.from(envPass, 'utf8');
       if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        this.loginLimiter.recordSuccess(clientKey);
         return { ok: true, token: this.issueToken() };
       }
-      return { ok: false, error: 'Passcode operator tidak valid.' };
+      const fail = this.loginLimiter.recordFailure(clientKey);
+      if (!fail.allowed) {
+        return {
+          ok: false,
+          rateLimited: true,
+          retryAfterSec: fail.retryAfterSec,
+          remainingAttempts: 0,
+          error: `Terlalu banyak percobaan login gagal. Akun dikunci sementara selama ${fail.retryAfterSec} detik.`,
+        };
+      }
+      return {
+        ok: false,
+        remainingAttempts: fail.remainingAttempts,
+        error: `Passcode operator tidak valid (sisa ${fail.remainingAttempts} percobaan).`,
+      };
     }
 
     const stored = this.db.getMeta(META_KEY_PASSCODE_HASH);
@@ -90,9 +134,25 @@ export class OperatorAuthService {
     }
 
     if (this.verifyScryptHash(clean, stored)) {
+      this.loginLimiter.recordSuccess(clientKey);
       return { ok: true, token: this.issueToken() };
     }
-    return { ok: false, error: 'Passcode operator tidak valid.' };
+
+    const fail = this.loginLimiter.recordFailure(clientKey);
+    if (!fail.allowed) {
+      return {
+        ok: false,
+        rateLimited: true,
+        retryAfterSec: fail.retryAfterSec,
+        remainingAttempts: 0,
+        error: `Terlalu banyak percobaan login gagal. Akses login ditahan selama ${fail.retryAfterSec} detik.`,
+      };
+    }
+    return {
+      ok: false,
+      remainingAttempts: fail.remainingAttempts,
+      error: `Passcode operator tidak valid (sisa ${fail.remainingAttempts} percobaan).`,
+    };
   }
 
   public issueToken(): string {

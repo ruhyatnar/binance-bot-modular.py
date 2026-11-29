@@ -27,6 +27,10 @@ reconcile_callback: Optional[Callable[[str], Dict[str, Any]]] = None
 set_preset_callback: Optional[Callable[[str, Optional[str]], Dict[str, Any]]] = None
 metrics_callback: Optional[Callable[[int], str]] = None
 health_callback: Optional[Callable[[int], Dict[str, Any]]] = None
+refresh_filters_callback: Optional[Callable[[], Dict[str, Any]]] = None
+upsert_symbol_override_callback: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None
+delete_symbol_override_callback: Optional[Callable[[str], bool]] = None
+cancel_trailing_buy_callback: Optional[Callable[[str], bool]] = None
 _connected_ws_clients: int = 0
 
 
@@ -78,6 +82,17 @@ class StrategyModePayload(BaseModel):
     positionSizingMode: Optional[str] = None
 
 
+class SymbolOverridePayload(BaseModel):
+    quoteOrderUsdt: Optional[float] = None
+    takeProfitPct: Optional[float] = None
+    trailingStopPct: Optional[float] = None
+    gainThresholdPct: Optional[float] = None
+    maxRsiEntry: Optional[float] = None
+    trailingBuyEnabled: Optional[bool] = None
+    trailingBuyReboundPct: Optional[float] = None
+    gridTakeProfitEnabled: Optional[bool] = None
+
+
 @app.get("/api/v1/health")
 async def api_health():
     if health_callback is not None:
@@ -99,11 +114,42 @@ async def api_metrics():
 
 
 @app.post("/api/v1/auth/login")
-async def api_login(payload: LoginPayload):
-    if auth_manager is None or not auth_manager.verify_passcode(payload.passcode):
+async def api_login(payload: LoginPayload, request: Request):
+    if auth_manager is None:
         return api_error_response(
-            status.HTTP_401_UNAUTHORIZED, "INVALID_CREDENTIALS", "Passcode operator tidak valid."
+            status.HTTP_503_SERVICE_UNAVAILABLE, "AUTH_NOT_READY", "Autentikasi belum siap."
         )
+    client_ip = request.client.host if request.client else "unknown"
+    allowed, retry_after, remaining = auth_manager.login_limiter.check(client_ip)
+    if not allowed:
+        resp = api_error_response(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            f"Terlalu banyak percobaan login gagal. Coba lagi dalam {retry_after} detik.",
+            {"retryAfterSec": retry_after},
+        )
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp
+
+    if not auth_manager.verify_passcode(payload.passcode):
+        ok_after, block_sec, rem_after = auth_manager.login_limiter.record_failure(client_ip)
+        if not ok_after:
+            resp = api_error_response(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                f"Terlalu banyak percobaan login gagal. Akses login ditahan {block_sec} detik.",
+                {"retryAfterSec": block_sec},
+            )
+            resp.headers["Retry-After"] = str(block_sec)
+            return resp
+        return api_error_response(
+            status.HTTP_401_UNAUTHORIZED,
+            "INVALID_CREDENTIALS",
+            f"Passcode operator tidak valid (sisa {rem_after} percobaan).",
+            {"remainingAttempts": rem_after},
+        )
+
+    auth_manager.login_limiter.record_success(client_ip)
     return {"token": auth_manager.issue_token()}
 
 
@@ -186,6 +232,63 @@ async def api_reconcile(_: None = Depends(require_operator)):
             status.HTTP_503_SERVICE_UNAVAILABLE, "ENGINE_NOT_READY", "Reconciler belum siap."
         )
     return {"report": reconcile_callback("Operator")}
+
+
+@app.post("/api/v1/exchange/filters/refresh")
+async def api_refresh_exchange_filters(_: None = Depends(require_operator)):
+    if refresh_filters_callback is None:
+        return api_error_response(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "ENGINE_NOT_READY", "Filter cache belum siap."
+        )
+    return refresh_filters_callback()
+
+
+@app.put("/api/v1/config/symbol-override/{symbol}")
+async def api_upsert_symbol_override(
+    symbol: str, payload: SymbolOverridePayload, _: None = Depends(require_operator)
+):
+    if upsert_symbol_override_callback is None:
+        return api_error_response(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "ENGINE_NOT_READY", "Engine override belum siap."
+        )
+    raw = {k: v for k, v in payload.model_dump().items() if v is not None}
+    res = upsert_symbol_override_callback(symbol, raw)
+    if not res.get("ok"):
+        return api_error_response(
+            status.HTTP_400_BAD_REQUEST,
+            "VALIDATION_ERROR",
+            "Parameter override simbol tidak valid.",
+            {"issues": res.get("issues", [])},
+        )
+    return res
+
+
+@app.delete("/api/v1/config/symbol-override/{symbol}")
+async def api_delete_symbol_override(symbol: str, _: None = Depends(require_operator)):
+    if delete_symbol_override_callback is None:
+        return api_error_response(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "ENGINE_NOT_READY", "Engine override belum siap."
+        )
+    removed = delete_symbol_override_callback(symbol)
+    if not removed:
+        return api_error_response(
+            status.HTTP_404_NOT_FOUND, "OVERRIDE_NOT_FOUND", f"Override untuk {symbol.upper()} tidak ditemukan."
+        )
+    return {"deleted": True, "symbol": symbol.upper()}
+
+
+@app.delete("/api/v1/trailing-buy/{symbol}")
+async def api_cancel_trailing_buy(symbol: str, _: None = Depends(require_operator)):
+    if cancel_trailing_buy_callback is None:
+        return api_error_response(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "ENGINE_NOT_READY", "Trailing Buy tracker belum siap."
+        )
+    canceled = cancel_trailing_buy_callback(symbol)
+    if not canceled:
+        return api_error_response(
+            status.HTTP_404_NOT_FOUND, "WATCH_NOT_FOUND", f"Watch Trailing Buy untuk {symbol.upper()} tidak ditemukan."
+        )
+    return {"canceled": True, "symbol": symbol.upper()}
 
 
 @app.get("/api/v1/protections")

@@ -2,11 +2,17 @@ import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import type { ExecutionMode, TransportPath } from '../types/trading';
 import {
-  DEFAULT_EXCHANGE_FILTERS,
   formatOrderPrice,
   formatOrderQuantity,
   validateMinNotional,
+  type ExchangeSymbolFilter,
 } from '../engine/tradingLogic';
+import {
+  ApiWeightGuard,
+  ExchangeFilterCache,
+  type ApiWeightStatus,
+  type ExchangeFilterCacheSnapshot,
+} from '../engine/hardening';
 import { buildClientOrderId, nextBackoffMs } from '../engine/orderIdentity';
 
 export const MAX_TRADE_PAGES = 5;
@@ -77,6 +83,8 @@ export class BinanceHybridClient {
   private userStreamReconnectTimer: NodeJS.Timeout | null = null;
   private userStreamBackoffMs = 2000;
   private userStreamHandler: ((ev: UserDataStreamEvent) => void) | null = null;
+  private readonly filterCache = new ExchangeFilterCache(3600_000);
+  private readonly weightGuard = new ApiWeightGuard(6000, 80);
   private onLog: (level: 'INFO' | 'WARN' | 'ERROR' | 'EXEC', module: string, msg: string) => void;
 
   constructor(
@@ -86,6 +94,81 @@ export class BinanceHybridClient {
     this.apiSecret = process.env.BINANCE_API_SECRET?.trim() ?? '';
     this.testnet = (process.env.BINANCE_TESTNET ?? 'true').toLowerCase() !== 'false';
     this.onLog = onLog;
+  }
+
+  public setApiWeightLimitPct(limitPct: number): void {
+    this.weightGuard.setLimitPct(limitPct);
+  }
+
+  public isApiWeightThrottled(): boolean {
+    return this.weightGuard.isThrottled();
+  }
+
+  public getApiWeightStatus(): ApiWeightStatus {
+    return this.weightGuard.getStatus();
+  }
+
+  public recordPublicResponseWeight(res: Response): void {
+    const header = res.headers.get('x-mbx-used-weight-1m');
+    if (header !== null) {
+      this.weightGuard.recordHeaderWeight(header);
+    } else {
+      this.weightGuard.recordEstimatedWeight(2);
+    }
+  }
+
+  public getSymbolFilter(symbol: string): ExchangeSymbolFilter {
+    return this.filterCache.getFilter(symbol);
+  }
+
+  public getExchangeFilterSnapshot(activeSymbols: string[]): ExchangeFilterCacheSnapshot {
+    return this.filterCache.getSnapshot(activeSymbols);
+  }
+
+  /**
+   * Fetches and caches Binance /api/v3/exchangeInfo filters (PRICE_FILTER, LOT_SIZE, NOTIONAL/MIN_NOTIONAL).
+   * Always uses hardcoded official Binance host (zero user-controlled URL / zero SSRF surface).
+   */
+  public async refreshExchangeFilters(symbols: string[], force = false): Promise<number> {
+    if (!force && !this.filterCache.isExpired()) {
+      return 0;
+    }
+    const clean = Array.from(
+      new Set(symbols.map((s) => s.trim().toUpperCase()).filter((s) => /^[A-Z0-9]{2,12}USDT$/.test(s)))
+    );
+    if (clean.length === 0) return 0;
+
+    const baseHost = this.testnet && this.hasCredentials()
+      ? 'https://testnet.binance.vision'
+      : 'https://api.binance.com';
+    const qs = encodeURIComponent(JSON.stringify(clean));
+    const url = `${baseHost}/api/v3/exchangeInfo?symbols=${qs}`;
+
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+      this.recordPublicResponseWeight(res);
+      if (!res.ok) {
+        this.onLog('WARN', 'ExchangeInfo', `Refresh exchangeInfo gagal (HTTP ${res.status}); memakai cache/fallback.`);
+        return 0;
+      }
+      const payload = (await res.json()) as unknown;
+      const updated = this.filterCache.updateFromExchangeInfo(payload);
+      if (updated > 0) {
+        this.onLog(
+          'INFO',
+          'ExchangeInfo',
+          `Filter exchangeInfo ter-cache untuk ${updated} pair (LOT_SIZE, PRICE_FILTER, NOTIONAL).`
+        );
+      }
+      return updated;
+    } catch (err) {
+      this.onLog(
+        'WARN',
+        'ExchangeInfo',
+        `Tidak dapat menjangkau Binance exchangeInfo (${(err as Error).message}); fallback filter lokal aktif.`
+      );
+      return 0;
+    }
   }
 
   public hasCredentials(): boolean {
@@ -358,6 +441,7 @@ export class BinanceHybridClient {
         reject(new Error('Timeout WebSocket API request'));
       }, 3000);
 
+      this.weightGuard.recordEstimatedWeight(1);
       this.pendingRequests.set(id, { resolve, reject, timer });
       this.wsApi!.send(JSON.stringify({ id, method, params: signedParams }));
     });
@@ -384,9 +468,20 @@ export class BinanceHybridClient {
       method: httpMethod,
       headers: { 'X-MBX-APIKEY': this.apiKey },
     });
+    const usedHeader = res.headers.get('x-mbx-used-weight-1m');
+    if (usedHeader !== null) {
+      this.weightGuard.recordHeaderWeight(usedHeader);
+    } else {
+      this.weightGuard.recordEstimatedWeight(httpMethod === 'GET' ? 10 : 1);
+    }
     const data = (await res.json()) as Record<string, unknown>;
     if (!res.ok) {
-      throw new Error(String(data.msg ?? `Binance REST error ${res.status}`));
+      const errCode = data.code !== undefined ? `[${data.code}] ` : `[HTTP ${res.status}] `;
+      const err = new Error(`${errCode}${String(data.msg ?? `Binance REST error ${res.status}`)}`) as Error & {
+        code?: string | number;
+      };
+      err.code = (data.code as string | number | undefined) ?? res.status;
+      throw err;
     }
     return data;
   }
@@ -400,12 +495,7 @@ export class BinanceHybridClient {
   ): Promise<ExecutedOrderResult> {
     const sym = symbol.toUpperCase();
     const cid = clientOrderId ?? buildClientOrderId('vol', sym);
-    const filter = DEFAULT_EXCHANGE_FILTERS[sym] ?? {
-      symbol: sym,
-      tickSize: 0.01,
-      stepSize: 0.001,
-      minNotional: 5,
-    };
+    const filter = this.filterCache.getFilter(sym);
 
     if (mode === 'PAPER' || !this.hasCredentials()) {
       const simulatedSlippage = 1 + 0.0003; // 3 bps realistic market impact
@@ -456,12 +546,7 @@ export class BinanceHybridClient {
   ): Promise<ExecutedOrderResult> {
     const sym = symbol.toUpperCase();
     const cid = clientOrderId ?? buildClientOrderId('tp', sym);
-    const filter = DEFAULT_EXCHANGE_FILTERS[sym] ?? {
-      symbol: sym,
-      tickSize: 0.01,
-      stepSize: 0.001,
-      minNotional: 5,
-    };
+    const filter = this.filterCache.getFilter(sym);
     const formattedQty = formatOrderQuantity(quantity, filter.stepSize);
     const formattedPrice = formatOrderPrice(price, filter.tickSize);
 
@@ -535,12 +620,7 @@ export class BinanceHybridClient {
   ): Promise<ExecutedOrderResult> {
     const sym = symbol.toUpperCase();
     const cid = clientOrderId ?? buildClientOrderId('sl', sym);
-    const filter = DEFAULT_EXCHANGE_FILTERS[sym] ?? {
-      symbol: sym,
-      tickSize: 0.01,
-      stepSize: 0.001,
-      minNotional: 5,
-    };
+    const filter = this.filterCache.getFilter(sym);
     const formattedQty = formatOrderQuantity(quantity, filter.stepSize);
 
     if (mode === 'PAPER' || !this.hasCredentials()) {

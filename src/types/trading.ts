@@ -96,14 +96,46 @@ export interface ActivePosition {
   entryPrice: number;
   currentPrice: number;
   quantity: number;
+  initialQuantity?: number;
   quoteSpent: number;
   highestPrice: number;
   trailingStopPrice: number;
   takeProfitPrice: number;
   takeProfitOrderId: number | null;
+  executedGridSteps?: number[];
+  realizedPartialPnlUsdt?: number;
   unrealizedPnlUsdt: number;
   unrealizedPnlPct: number;
   openedAt: number;
+}
+
+export interface GridSellStep {
+  stepIndex: number;
+  targetGainPct: number;
+  sellSharePct: number;
+}
+
+export interface SymbolConfigOverride {
+  quoteOrderUsdt?: number;
+  takeProfitPct?: number;
+  trailingStopPct?: number;
+  gainThresholdPct?: number;
+  maxRsiEntry?: number;
+  trailingBuyEnabled?: boolean;
+  trailingBuyReboundPct?: number;
+  gridTakeProfitEnabled?: boolean;
+}
+
+export interface TrailingBuyWatch {
+  symbol: string;
+  triggerPrice: number;
+  currentPrice: number;
+  lowestPrice: number;
+  reboundPct: number;
+  reboundTargetPrice: number;
+  reason: string;
+  armedAt: number;
+  expiresAt: number;
 }
 
 export interface TradeAuditRecord {
@@ -290,7 +322,48 @@ export interface HealthReadinessResponse {
   activeLocks: number;
   wsClients: number;
   dbOk: boolean;
+  apiWeightUsed1m: number;
+  apiWeightThrottled: boolean;
+  exchangeFiltersCached: number;
   serverTime: number;
+}
+
+export interface ExchangeFilterSummary {
+  symbol: string;
+  tickSize: number;
+  stepSize: number;
+  minNotional: number;
+}
+
+export interface ExchangeHardeningSnapshot {
+  apiWeight: {
+    usedWeight1m: number;
+    maxWeight1m: number;
+    limitPct: number;
+    utilizationPct: number;
+    throttled: boolean;
+    lastUpdated: number;
+  };
+  exchangeFilters: {
+    cachedSymbolsCount: number;
+    source: 'BINANCE_EXCHANGE_INFO' | 'DEFAULT_FALLBACK';
+    lastRefreshedAt: number | null;
+    ttlSec: number;
+    activeFilters: ExchangeFilterSummary[];
+  };
+  concurrency: {
+    queuedSymbolsCount: number;
+    postConfirmCooldownSec: number;
+    activeConfirmCooldowns: Array<{ symbol: string; remainingSec: number }>;
+  };
+  errorStats: {
+    transientCount: number;
+    fatalCount: number;
+    lastErrorCode: string | null;
+    lastErrorMessage: string | null;
+    lastErrorSeverity: 'TRANSIENT' | 'FATAL' | null;
+    lastErrorAt: number | null;
+  };
 }
 
 export interface ReconciliationReport {
@@ -325,6 +398,14 @@ export interface BotConfig {
   maxRsiEntry: number;
   cooldownSeconds: number;
   feeRatePct: number;
+  apiWeightLimitPct: number;
+  postConfirmCooldownSec: number;
+  trailingBuyEnabled: boolean;
+  trailingBuyReboundPct: number;
+  trailingBuyTimeoutSec: number;
+  gridTakeProfitEnabled: boolean;
+  gridSellSteps: GridSellStep[];
+  symbolOverrides: Record<string, SymbolConfigOverride>;
   executionMode: ExecutionMode;
   protections: ProtectionsConfig;
 }
@@ -370,6 +451,7 @@ export interface SystemSnapshot {
   totalFeesUsdt: number;
   config: BotConfig;
   protections: ProtectionsSnapshot;
+  hardening: ExchangeHardeningSnapshot;
   analytics: PerformanceSummary;
   lastReconciliation: ReconciliationReport | null;
   tickers: SymbolTicker[];
@@ -377,6 +459,7 @@ export interface SystemSnapshot {
   candlesBySymbol: Record<string, CandlePoint[]>;
   trackedOrders: TrackedOrder[];
   activePositions: ActivePosition[];
+  trailingBuyWatches: TrailingBuyWatch[];
   tradeHistory: TradeAuditRecord[];
   logs: LogEntry[];
   telegram: TelegramStatus;

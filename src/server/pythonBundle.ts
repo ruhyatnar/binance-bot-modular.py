@@ -15,14 +15,27 @@ function categorizeFile(relPath: string): string {
   return 'Root Bootstrap';
 }
 
+const IGNORED_DIRS = new Set(['__pycache__', '.pytest_cache', '.mypy_cache', '.venv', 'venv']);
+
+function isIgnoredFile(fileName: string): boolean {
+  return (
+    fileName.endsWith('.pyc') ||
+    fileName.endsWith('.pyo') ||
+    fileName === '.DS_Store' ||
+    fileName === 'creds.yaml'
+  );
+}
+
 function walkFiles(dir: string, base: string, out: PythonBundleFileMeta[]): void {
   if (!fs.existsSync(dir)) return;
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
-    const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      walkFiles(full, base, out);
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      walkFiles(path.join(dir, entry.name), base, out);
     } else if (entry.isFile()) {
+      if (isIgnoredFile(entry.name)) continue;
+      const full = path.join(dir, entry.name);
       const rel = path.relative(base, full).split(path.sep).join('/');
       const stat = fs.statSync(full);
       out.push({
@@ -51,9 +64,14 @@ export function readPythonBundleFile(relPath: string): { path: string; content: 
   if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
     return null;
   }
+  const rel = path.relative(BUNDLE_ROOT, resolved).split(path.sep).join('/');
+  const segments = rel.split('/');
+  if (segments.some((seg) => IGNORED_DIRS.has(seg)) || isIgnoredFile(segments[segments.length - 1] ?? '')) {
+    return null;
+  }
   const content = fs.readFileSync(resolved, 'utf8');
   return {
-    path: path.relative(BUNDLE_ROOT, resolved).split(path.sep).join('/'),
+    path: rel,
     content,
   };
 }

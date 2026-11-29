@@ -92,6 +92,7 @@ class SpeedExecutionEngine:
                     request_id=req_id,
                 )
                 if isinstance(res, dict) and res.get("orderId"):
+                    self.fallback_rest.weight_guard.record_estimated_weight(1)
                     res["_transport"] = "WS_API"
                     res["clientOrderId"] = res.get("clientOrderId") or new_client_order_id
                     return res
@@ -125,6 +126,7 @@ class SpeedExecutionEngine:
                     request_id=str(uuid.uuid4()),
                 )
                 if isinstance(res, dict) and res.get("orderId"):
+                    self.fallback_rest.weight_guard.record_estimated_weight(1)
                     res["_transport"] = "WS_API"
                     res["clientOrderId"] = res.get("clientOrderId") or new_client_order_id
                     return res
@@ -160,6 +162,7 @@ class SpeedExecutionEngine:
                     request_id=str(uuid.uuid4()),
                 )
                 if isinstance(res, dict) and res.get("orderId"):
+                    self.fallback_rest.weight_guard.record_estimated_weight(1)
                     res["_transport"] = "WS_API"
                     res["clientOrderId"] = res.get("clientOrderId") or new_client_order_id
                     return res
@@ -174,11 +177,13 @@ class SpeedExecutionEngine:
     def cancel_order(self, symbol: str, order_id: int) -> Dict[str, Any]:
         if self.ws_stream_id and self.ubwa.is_stream_active(self.ws_stream_id):
             try:
-                return self.ubwa.send_websocket_api_request(
+                res = self.ubwa.send_websocket_api_request(
                     stream_id=self.ws_stream_id,
                     method="order.cancel",
                     params={"symbol": symbol.upper(), "orderId": order_id},
                 )
+                self.fallback_rest.weight_guard.record_estimated_weight(1)
+                return res
             except Exception:
                 pass
         return self.fallback_rest.cancel_order(symbol, order_id)

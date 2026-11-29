@@ -10,7 +10,15 @@ from core.analytics import compute_performance_analytics, trades_to_csv
 from core.backtester import run_backtest, run_backtest_comparison
 from core.database import AuditDatabase
 from core.depth_manager import DepthCacheEngine
+from core.execution_strategies import (
+    DEFAULT_GRID_SELL_STEPS,
+    TrailingBuyTracker,
+    evaluate_grid_take_profit,
+    resolve_effective_symbol_config,
+    validate_symbol_override,
+)
 from core.executor import OrderLifecycleManager
+from core.hardening import SymbolExecutionQueue, classify_exchange_error
 from core.metrics import format_prometheus_metrics
 from core.order_identity import build_client_order_id
 from core.protections import PairLock, ProtectionManager, ProtectionsConfig
@@ -92,7 +100,13 @@ async def main() -> None:
     symbols = [s.upper() for s in exch_cfg.get("pairs", ["BTCUSDT", "ETHUSDT", "SOLUSDT"])]
     blacklist = {s.upper() for s in exch_cfg.get("pair_blacklist", [])}
 
+    api_weight_limit_pct = float(risk_cfg.get("api_weight_limit_pct", 80))
+    post_confirm_cooldown_sec = float(risk_cfg.get("post_confirm_cooldown_seconds", 5))
+
     speed_engine = SpeedExecutionEngine(api_key=api_key, api_secret=api_secret, testnet=testnet)
+    speed_engine.fallback_rest.weight_guard.limit_pct = api_weight_limit_pct
+    symbol_queue = SymbolExecutionQueue()
+    error_stats = {"transient_count": 0, "fatal_count": 0, "last_code": None, "last_severity": None}
     depth = DepthCacheEngine(exchange="binance.com-testnet" if testnet else "binance.com")
     executor = OrderLifecycleManager(speed_engine, default_timeout=float(strat_cfg["orphan_timeout_seconds"]))
     trailing = DynamicTrailingEngine(
@@ -119,15 +133,50 @@ async def main() -> None:
     )
     indicators = HistoricalIndicatorEngine(api_key=api_key, api_secret=api_secret, testnet=testnet)
     db = AuditDatabase(cfg["database"]["sqlite_path"])
+    trailing_buy_tracker = TrailingBuyTracker()
+
+    strat_cfg.setdefault("symbol_overrides", {})
+    tb_cfg = strat_cfg.setdefault("trailing_buy", {"enabled": False, "rebound_pct": 0.35, "timeout_seconds": 120})
+    gtp_cfg = strat_cfg.setdefault("grid_take_profit", {"enabled": False, "steps": list(DEFAULT_GRID_SELL_STEPS)})
+
+    def sync_phase5_state() -> None:
+        system_state.trailing_buy_enabled = bool(tb_cfg.get("enabled", False))
+        system_state.trailing_buy_rebound_pct = float(tb_cfg.get("rebound_pct", 0.35))
+        system_state.trailing_buy_timeout_sec = int(tb_cfg.get("timeout_seconds", 120))
+        system_state.trailing_buy_watches = trailing_buy_tracker.list_watches()
+        system_state.grid_take_profit_enabled = bool(gtp_cfg.get("enabled", False))
+        system_state.grid_sell_steps = list(gtp_cfg.get("steps") or DEFAULT_GRID_SELL_STEPS)
+        system_state.symbol_overrides = {
+            k: dict(v) for k, v in (strat_cfg.get("symbol_overrides") or {}).items()
+        }
+        system_state.active_positions = {
+            sym: {
+                "symbol": p.symbol,
+                "entry_price": p.entry_price,
+                "quantity": p.quantity,
+                "initial_quantity": p.initial_quantity,
+                "highest_price": p.highest_price,
+                "stop_price": round(p.stop_price, 6),
+                "take_profit_price": p.take_profit_price,
+                "executed_grid_steps": list(p.executed_grid_steps),
+                "realized_partial_pnl_usdt": round(p.realized_partial_pnl_usdt, 4),
+            }
+            for sym, p in trailing.positions.items()
+        }
 
     # Restore open positions & active pair locks on service restart
     for saved in db.load_open_positions():
+        eff = resolve_effective_symbol_config(cfg, saved["symbol"])
         trailing.open_position(
             symbol=saved["symbol"],
             entry_price=saved["entry_price"],
             quantity=saved["quantity"],
             take_profit_price=saved["take_profit_price"],
             take_profit_order_id=saved["take_profit_order_id"],
+            trailing_pct=eff["trailing_stop_pct"],
+            initial_quantity=saved.get("initial_quantity"),
+            executed_grid_steps=saved.get("executed_grid_steps"),
+            realized_partial_pnl_usdt=float(saved.get("realized_partial_pnl_usdt", 0.0)),
         )
 
     restored_locks = [
@@ -179,23 +228,33 @@ async def main() -> None:
 
     async def execute_panic_exit() -> str:
         system_state.is_running = False
+        trailing_buy_tracker.clear_all()
         canceled = executor.cancel_all_open_orders()
         closed = 0
         for sym, pos in list(trailing.positions.items()):
-            try:
-                cid = build_client_order_id("pnc_", sym)
-                res = speed_engine.place_fast_market_sell(sym, pos.quantity, new_client_order_id=cid)
-                oid, qty, avg_p = speed_engine.parse_fill(res, pos.entry_price)
-                pnl = trailing.compute_net_pnl(pos, avg_p)
-                system_state.daily_pnl += pnl
-                system_state.daily_drawdown_pct = compute_drawdown_pct()
-                db.record_order(oid, sym, "SELL", avg_p, qty, "PANIC_EXIT", pnl_usdt=pnl, client_order_id=cid)
-                db.remove_position(sym)
-                trailing.positions.pop(sym, None)
-                protections.on_trade_closed(sym, pnl, pnl < 0, system_state.daily_drawdown_pct)
-                closed += 1
-            except Exception as err:
-                logger.error("Gagal panic sell %s: %s", sym, err)
+            async with symbol_queue.lock(sym):
+                if sym not in trailing.positions:
+                    continue
+                try:
+                    cid = build_client_order_id("pnc_", sym)
+                    res = speed_engine.place_fast_market_sell(sym, pos.quantity, new_client_order_id=cid)
+                    oid, qty, avg_p = speed_engine.parse_fill(res, pos.entry_price)
+                    pnl = trailing.compute_net_pnl(pos, avg_p)
+                    system_state.daily_pnl += pnl
+                    system_state.daily_drawdown_pct = compute_drawdown_pct()
+                    db.record_order(oid, sym, "SELL", avg_p, qty, "PANIC_EXIT", pnl_usdt=pnl, client_order_id=cid)
+                    db.remove_position(sym)
+                    trailing.positions.pop(sym, None)
+                    protections.on_trade_closed(sym, pnl, pnl < 0, system_state.daily_drawdown_pct)
+                    symbol_queue.mark_order_confirmed(sym, post_confirm_cooldown_sec)
+                    closed += 1
+                except Exception as err:
+                    classified = classify_exchange_error(err)
+                    if classified.severity == "TRANSIENT":
+                        error_stats["transient_count"] += 1
+                    else:
+                        error_stats["fatal_count"] += 1
+                    logger.error("Gagal panic sell %s [%s]: %s", sym, classified.code, err)
         persist_protections()
         summary = f"PANIC EXIT selesai: {canceled} order dibatalkan, {closed} posisi dilikuidasi."
         system_state.log(summary)
@@ -288,10 +347,32 @@ async def main() -> None:
             sizing=runtime_mode["sizing"],
         )
 
+    def sync_hardening_state() -> dict:
+        universe = list(dict.fromkeys(symbols + list(trailing.positions.keys())))
+        snap = {
+            "api_weight": speed_engine.fallback_rest.weight_guard.get_status(),
+            "exchange_filters": speed_engine.fallback_rest.filter_cache.get_snapshot(universe),
+            "post_confirm_cooldown_sec": post_confirm_cooldown_sec,
+            "active_cooldowns": [
+                {"symbol": sym, "remaining_sec": rem} for sym, rem in symbol_queue.active_cooldowns()
+            ],
+            "error_stats": dict(error_stats),
+        }
+        system_state.hardening = snap
+        return snap
+
+    def refresh_filters_cb() -> dict:
+        universe = list(dict.fromkeys(symbols + list(trailing.positions.keys())))
+        updated = speed_engine.fallback_rest.refresh_exchange_filters(universe, force=True)
+        h = sync_hardening_state()
+        return {"updated": updated, "snapshot": h["exchange_filters"]}
+
     def health_cb(ws_clients: int) -> dict:
+        h = sync_hardening_state()
         snap = system_state.get_snapshot()
+        throttled = bool(h["api_weight"].get("throttled"))
         return {
-            "status": "degraded" if snap.get("circuit_breaker_tripped") else "ok",
+            "status": "degraded" if (snap.get("circuit_breaker_tripped") or throttled) else "ok",
             "uptimeSec": snap.get("uptime_sec", 0),
             "executionMode": "TESTNET" if testnet else "MAINNET",
             "isRunning": snap.get("is_running", False),
@@ -301,6 +382,9 @@ async def main() -> None:
             "activePositions": len(trailing.positions),
             "trackedOrders": len(executor.orders),
             "activeLocks": len(protections.get_active_locks()),
+            "apiWeightUsed1m": h["api_weight"].get("used_weight_1m", 0),
+            "apiWeightThrottled": throttled,
+            "exchangeFiltersCached": h["exchange_filters"].get("cached_symbols_count", 0),
             "wsClients": ws_clients,
         }
 
@@ -316,21 +400,23 @@ async def main() -> None:
             cid = str(msg.get("c", ""))
             sym = str(msg.get("s", "")).upper()
             status_val = str(msg.get("X", "")).upper()
-            if status_val in ("FILLED", "CANCELED", "EXPIRED", "REJECTED"):
-                executor.mark_order_terminal(order_id, status_val, client_order_id=cid)
-                pos = trailing.positions.get(sym)
-                if status_val == "FILLED" and pos and pos.take_profit_order_id == order_id:
-                    fill_p = float(msg.get("L") or msg.get("p") or pos.take_profit_price)
-                    exec_q = float(msg.get("z") or pos.quantity)
-                    pnl = trailing.compute_net_pnl(pos, fill_p)
-                    system_state.daily_pnl += pnl
-                    system_state.daily_drawdown_pct = compute_drawdown_pct()
-                    db.record_order(order_id, sym, "SELL", fill_p, exec_q, "TAKE_PROFIT_FILLED_WS", pnl_usdt=pnl, client_order_id=cid)
-                    db.remove_position(sym)
-                    trailing.positions.pop(sym, None)
-                    system_state.log(f"[USER_STREAM] TP #{order_id} ({sym}) FILLED @ {fill_p:.4f} | PnL {pnl:+.2f} USDT")
-                else:
-                    system_state.log(f"[USER_STREAM] Order #{order_id} ({sym}) -> {status_val}")
+            async with symbol_queue.lock(sym):
+                if status_val in ("FILLED", "CANCELED", "EXPIRED", "REJECTED"):
+                    executor.mark_order_terminal(order_id, status_val, client_order_id=cid)
+                    pos = trailing.positions.get(sym)
+                    if status_val == "FILLED" and pos and pos.take_profit_order_id == order_id:
+                        fill_p = float(msg.get("L") or msg.get("p") or pos.take_profit_price)
+                        exec_q = float(msg.get("z") or pos.quantity)
+                        pnl = trailing.compute_net_pnl(pos, fill_p)
+                        system_state.daily_pnl += pnl
+                        system_state.daily_drawdown_pct = compute_drawdown_pct()
+                        db.record_order(order_id, sym, "SELL", fill_p, exec_q, "TAKE_PROFIT_FILLED_WS", pnl_usdt=pnl, client_order_id=cid)
+                        db.remove_position(sym)
+                        trailing.positions.pop(sym, None)
+                        system_state.log(f"[USER_STREAM] TP #{order_id} ({sym}) FILLED @ {fill_p:.4f} | PnL {pnl:+.2f} USDT")
+                    else:
+                        system_state.log(f"[USER_STREAM] Order #{order_id} ({sym}) -> {status_val}")
+                    symbol_queue.mark_order_confirmed(sym, post_confirm_cooldown_sec)
 
     user_stream = UserDataStreamClient(
         api_key=api_key,
@@ -338,6 +424,35 @@ async def main() -> None:
         on_event=handle_user_stream_event,
         on_status_change=lambda ok: setattr(system_state, "user_data_stream_connected", ok),
     )
+
+    def upsert_symbol_override_cb(symbol: str, payload: dict) -> dict:
+        sym = symbol.strip().upper()
+        cleaned, issues = validate_symbol_override(sym, payload, cfg)
+        if issues:
+            return {"ok": False, "issues": issues}
+        overrides_map = strat_cfg.setdefault("symbol_overrides", {})
+        overrides_map[sym] = cleaned
+        sync_phase5_state()
+        system_state.log(f"[OVERRIDE] Konfigurasi khusus {sym} diperbarui oleh operator.")
+        return {"ok": True, "symbol": sym, "override": cleaned}
+
+    def delete_symbol_override_cb(symbol: str) -> bool:
+        sym = symbol.strip().upper()
+        overrides_map = strat_cfg.get("symbol_overrides") or {}
+        if sym not in overrides_map:
+            return False
+        overrides_map.pop(sym, None)
+        sync_phase5_state()
+        system_state.log(f"[OVERRIDE] Konfigurasi khusus {sym} dihapus (kembali ke global).")
+        return True
+
+    def cancel_trailing_buy_cb(symbol: str) -> bool:
+        sym = symbol.strip().upper()
+        canceled = trailing_buy_tracker.cancel(sym)
+        if canceled:
+            sync_phase5_state()
+            system_state.log(f"[TRAILING_BUY] Watch {sym} dibatalkan oleh operator.")
+        return canceled
 
     server_module.panic_exit_callback = execute_panic_exit
     server_module.lock_pair_callback = lock_pair_cb
@@ -351,6 +466,12 @@ async def main() -> None:
     server_module.set_preset_callback = set_preset_cb
     server_module.metrics_callback = metrics_cb
     server_module.health_callback = health_cb
+    server_module.refresh_filters_callback = refresh_filters_cb
+    server_module.upsert_symbol_override_callback = upsert_symbol_override_cb
+    server_module.delete_symbol_override_callback = delete_symbol_override_cb
+    server_module.cancel_trailing_buy_callback = cancel_trailing_buy_cb
+    sync_phase5_state()
+    refresh_filters_cb()
     persist_protections()
     get_analytics_cb()
     run_reconcile_cb("StartupSync")
@@ -483,118 +604,274 @@ async def main() -> None:
                 active_universe = list(dict.fromkeys(symbols + list(trailing.positions.keys())))
 
                 for sym in active_universe:
-                    bids, asks = depth.get_orderbook(sym, limit=5)
-                    if not bids or not asks:
-                        continue
-                    best_bid, best_ask = float(bids[0][0]), float(asks[0][0])
-                    mid = (best_bid + best_ask) / 2.0
-                    system_state.active_depth = {"symbol": sym, "bids": bids, "asks": asks}
-                    system_state.record_sparkline(sym, mid)
+                    async with symbol_queue.lock(sym):
+                        bids, asks = depth.get_orderbook(sym, limit=5)
+                        if not bids or not asks:
+                            continue
+                        best_bid, best_ask = float(bids[0][0]), float(asks[0][0])
+                        mid = (best_bid + best_ask) / 2.0
+                        system_state.active_depth = {"symbol": sym, "bids": bids, "asks": asks}
+                        system_state.record_sparkline(sym, mid)
 
-                    # Monitor trailing stop & take profit
-                    exit_trigger = trailing.update_price(sym, best_bid)
-                    if exit_trigger and sym in trailing.positions:
-                        pos = trailing.positions[sym]
-                        if pos.take_profit_order_id and exit_trigger == "TRAILING_STOP":
-                            speed_engine.cancel_order(sym, pos.take_profit_order_id)
-                            executor.mark_order_terminal(pos.take_profit_order_id, "CANCELED")
-                        sell_cid = build_client_order_id("sl_" if exit_trigger == "TRAILING_STOP" else "tp_", sym)
-                        sell_res = speed_engine.place_fast_market_sell(sym, pos.quantity, new_client_order_id=sell_cid)
-                        oid, qty, avg_p = speed_engine.parse_fill(sell_res, best_bid)
-                        pnl = trailing.compute_net_pnl(pos, avg_p)
-                        system_state.daily_pnl += pnl
-                        system_state.daily_drawdown_pct = compute_drawdown_pct()
-                        db.record_order(
-                            oid, sym, "SELL", avg_p, qty, exit_trigger, pnl_usdt=pnl, client_order_id=sell_cid
+                        eff_cfg = resolve_effective_symbol_config(cfg, sym)
+
+                        # Phase 5: Evaluate Multi-Step Grid Take-Profit partial exit before single-TP / TSL
+                        if sym in trailing.positions and eff_cfg["grid_take_profit_enabled"]:
+                            pos = trailing.positions[sym]
+                            sym_filter = speed_engine.fallback_rest.filter_cache.get_filter(sym)
+                            grid_eval = evaluate_grid_take_profit(
+                                entry_price=pos.entry_price,
+                                current_price=best_bid,
+                                initial_quantity=pos.initial_quantity,
+                                remaining_quantity=pos.quantity,
+                                executed_steps=pos.executed_grid_steps,
+                                steps=eff_cfg["grid_sell_steps"],
+                                fee_rate_pct=float(strat_cfg["fee_rate_pct"]),
+                                min_notional_usdt=float(sym_filter.get("minNotional", 5.0)),
+                            )
+                            if grid_eval["should_sell"] and grid_eval["step_index"] is not None:
+                                step_idx = int(grid_eval["step_index"])
+                                sell_qty = float(grid_eval["sell_quantity"])
+                                sell_cid = build_client_order_id(f"g{step_idx}_", sym)
+                                if pos.take_profit_order_id and grid_eval["is_final_exit"]:
+                                    speed_engine.cancel_order(sym, pos.take_profit_order_id)
+                                    executor.mark_order_terminal(pos.take_profit_order_id, "CANCELED")
+                                sell_res = speed_engine.place_fast_market_sell(
+                                    sym, sell_qty, new_client_order_id=sell_cid
+                                )
+                                oid, exec_qty, avg_p = speed_engine.parse_fill(sell_res, best_bid)
+                                step_pnl = trailing.compute_net_pnl(pos, avg_p, sell_quantity=exec_qty)
+                                system_state.daily_pnl += step_pnl
+                                system_state.daily_drawdown_pct = compute_drawdown_pct()
+                                status_tag = f"GRID_TP_STEP_{step_idx}"
+                                db.record_order(
+                                    oid, sym, "SELL", avg_p, exec_qty, status_tag, pnl_usdt=step_pnl, client_order_id=sell_cid
+                                )
+                                pos.executed_grid_steps.append(step_idx)
+                                pos.realized_partial_pnl_usdt += step_pnl
+                                pos.quantity = max(0.0, pos.quantity - exec_qty)
+                                symbol_queue.mark_order_confirmed(sym, post_confirm_cooldown_sec)
+
+                                if grid_eval["is_final_exit"] or pos.quantity <= 1e-9:
+                                    db.remove_position(sym)
+                                    trailing.positions.pop(sym, None)
+                                    protections.on_trade_closed(
+                                        sym,
+                                        pos.realized_partial_pnl_usdt,
+                                        is_stop_loss=False,
+                                        daily_drawdown_pct=system_state.daily_drawdown_pct,
+                                    )
+                                    persist_protections()
+                                    system_state.log(
+                                        f"[GRID_TP] {sym} Step #{step_idx} FINAL @ {avg_p:.4f} | PnL Step {step_pnl:+.2f} USDT"
+                                    )
+                                    await tg_bot.send_message(
+                                        f"GRID TP FINAL {sym} (Step #{step_idx}) PnL Total: {pos.realized_partial_pnl_usdt:+.2f} USDT"
+                                    )
+                                    continue
+                                else:
+                                    db.upsert_position(
+                                        sym,
+                                        pos.entry_price,
+                                        pos.quantity,
+                                        pos.highest_price,
+                                        pos.stop_price,
+                                        pos.take_profit_price,
+                                        pos.take_profit_order_id,
+                                        initial_quantity=pos.initial_quantity,
+                                        executed_grid_steps=pos.executed_grid_steps,
+                                        realized_partial_pnl_usdt=pos.realized_partial_pnl_usdt,
+                                    )
+                                    system_state.log(
+                                        f"[GRID_TP] {sym} Step #{step_idx} parsial ({exec_qty}) @ {avg_p:.4f} | Sisa {pos.quantity:.6f}"
+                                    )
+
+                        # Monitor trailing stop & take profit
+                        exit_trigger = trailing.update_price(
+                            sym, best_bid, check_single_tp=not eff_cfg["grid_take_profit_enabled"]
                         )
-                        db.remove_position(sym)
-                        trailing.positions.pop(sym, None)
-                        protections.on_trade_closed(
-                            sym,
-                            pnl,
-                            is_stop_loss=(exit_trigger == "TRAILING_STOP" and pnl < 0),
-                            daily_drawdown_pct=system_state.daily_drawdown_pct,
-                        )
-                        persist_protections()
-                        await tg_bot.send_message(f"EXIT {sym} ({exit_trigger}) PnL: {pnl:+.2f} USDT")
-                        continue
-
-                    # Screen new entries when active (skip blacklisted & locked pairs)
-                    if not system_state.is_running or sym in trailing.positions or sym in blacklist:
-                        continue
-                    locked, lock_reason = protections.is_locked(sym)
-                    if locked:
-                        continue
-                    if len(trailing.positions) >= int(risk_cfg["max_concurrent_positions"]):
-                        continue
-                    if depth.estimate_spread_bps(sym) > float(risk_cfg["max_spread_bps"]):
-                        continue
-
-                    vol_hit = screener.register_price_tick(sym, mid)
-                    should_enter = vol_hit
-                    active_preset = runtime_mode["preset"]
-                    if active_preset != "VOLATILITY_BREAKOUT":
-                        ind = indicators.get_indicators(sym)
-                        candles = indicators.get_cached_candles(sym)
-                        should_enter, _reason = evaluate_strategy_signal(
-                            preset=active_preset,
-                            candles=candles,
-                            indicators=ind,
-                            recent_gain_pct=float(strat_cfg["gain_threshold_pct"]) if vol_hit else 0.0,
-                            gain_threshold_pct=float(strat_cfg["gain_threshold_pct"]),
-                            max_rsi_entry=float(risk_cfg["max_rsi_entry"]),
-                        )
-
-                    if should_enter:
-                        ind = indicators.get_indicators(sym)
-                        if ind["rsi14"] > float(risk_cfg["max_rsi_entry"]):
-                            system_state.log(f"[RISK] Skip {sym}: RSI overbought ({ind['rsi14']})")
+                        if exit_trigger and sym in trailing.positions:
+                            pos = trailing.positions[sym]
+                            if pos.take_profit_order_id and exit_trigger == "TRAILING_STOP":
+                                speed_engine.cancel_order(sym, pos.take_profit_order_id)
+                                executor.mark_order_terminal(pos.take_profit_order_id, "CANCELED")
+                            sell_cid = build_client_order_id("sl_" if exit_trigger == "TRAILING_STOP" else "tp_", sym)
+                            sell_res = speed_engine.place_fast_market_sell(sym, pos.quantity, new_client_order_id=sell_cid)
+                            oid, qty, avg_p = speed_engine.parse_fill(sell_res, best_bid)
+                            pnl = trailing.compute_net_pnl(pos, avg_p)
+                            system_state.daily_pnl += pnl
+                            system_state.daily_drawdown_pct = compute_drawdown_pct()
+                            db.record_order(
+                                oid, sym, "SELL", avg_p, qty, exit_trigger, pnl_usdt=pnl, client_order_id=sell_cid
+                            )
+                            db.remove_position(sym)
+                            trailing.positions.pop(sym, None)
+                            total_trade_pnl = pos.realized_partial_pnl_usdt + pnl
+                            protections.on_trade_closed(
+                                sym,
+                                total_trade_pnl,
+                                is_stop_loss=(exit_trigger == "TRAILING_STOP" and total_trade_pnl < 0),
+                                daily_drawdown_pct=system_state.daily_drawdown_pct,
+                            )
+                            symbol_queue.mark_order_confirmed(sym, post_confirm_cooldown_sec)
+                            persist_protections()
+                            await tg_bot.send_message(f"EXIT {sym} ({exit_trigger}) PnL: {pnl:+.2f} USDT")
                             continue
 
-                        sizing = compute_adaptive_order_quote(
-                            mode=runtime_mode["sizing"],
-                            fixed_quote_usdt=float(strat_cfg["quote_order_usdt"]),
-                            balance_usdt=max(float(system_state.balance_usdt), float(strat_cfg["quote_order_usdt"])),
-                            price=mid,
-                            atr14=float(ind.get("atr14", 0.0)),
-                            risk_per_trade_pct=risk_per_trade_pct,
-                            atr_stop_multiplier=atr_stop_multiplier,
-                        )
-                        quote_usdt = max(10.0, float(sizing["quote_usdt"]))
-                        system_state.in_flight_notional_usdt += quote_usdt
-                        try:
-                            buy_cid = build_client_order_id("vol_", sym)
-                            buy_res = speed_engine.place_fast_market_buy(
-                                sym, quote_usdt, new_client_order_id=buy_cid
-                            )
-                            buy_oid, exec_qty, avg_fill = speed_engine.parse_fill(buy_res, mid)
-                        finally:
-                            system_state.in_flight_notional_usdt = max(
-                                0.0, system_state.in_flight_notional_usdt - quote_usdt
-                            )
-
-                        if exec_qty <= 0:
+                        # Screen new entries when active (skip blacklisted, locked, weight-throttled & cooldown pairs)
+                        if not system_state.is_running or sym in trailing.positions or sym in blacklist:
+                            trailing_buy_tracker.cancel(sym)
+                            continue
+                        if speed_engine.fallback_rest.weight_guard.is_throttled():
+                            continue
+                        if symbol_queue.is_in_cooldown(sym):
+                            continue
+                        locked, _lock_reason = protections.is_locked(sym)
+                        if locked:
+                            trailing_buy_tracker.cancel(sym)
+                            continue
+                        if len(trailing.positions) >= int(risk_cfg["max_concurrent_positions"]):
+                            continue
+                        if depth.estimate_spread_bps(sym) > float(risk_cfg["max_spread_bps"]):
                             continue
 
-                        db.record_order(
-                            buy_oid, sym, "BUY", avg_fill, exec_qty, "FILLED", client_order_id=buy_cid
-                        )
-                        tp_price = avg_fill * (1.0 + float(strat_cfg["take_profit_pct"]) / 100.0)
-                        tp_cid = build_client_order_id("tp_", sym)
-                        tp_res = speed_engine.place_fast_limit_sell(
-                            sym, exec_qty, tp_price, new_client_order_id=tp_cid
-                        )
-                        tp_oid = int(tp_res.get("orderId", 0))
-                        executor.register_order(tp_res, sym, "SELL", tp_price, exec_qty, client_order_id=tp_cid)
-                        pos = trailing.open_position(sym, avg_fill, exec_qty, tp_price, tp_oid)
-                        db.upsert_position(sym, avg_fill, exec_qty, avg_fill, pos.stop_price, tp_price, tp_oid)
-                        await tg_bot.send_message(
-                            f"ENTRY {sym} qty={exec_qty} @ {avg_fill:.4f} | TP={tp_price:.4f} | CID={buy_cid}"
-                        )
+                        # Phase 5: Evaluate armed Trailing Buy watch first
+                        execute_buy_now = False
+                        if trailing_buy_tracker.is_armed(sym):
+                            tb_dec = trailing_buy_tracker.evaluate_tick(sym, mid)
+                            if tb_dec["action"] == "TRIGGER_BUY":
+                                execute_buy_now = True
+                                system_state.log(
+                                    f"[TRAILING_BUY] Rebound terkonfirmasi untuk {sym} @ {mid:.4f} (trough {tb_dec['watch']['lowest_price']:.4f})."
+                                )
+                            elif tb_dec["action"] == "EXPIRED":
+                                system_state.log(f"[TRAILING_BUY] Watch {sym} kedaluwarsa ({tb_dec.get('reason')}).")
+                                continue
+                            else:
+                                continue
 
+                        if not execute_buy_now:
+                            vol_hit = screener.register_price_tick(sym, mid)
+                            should_enter = vol_hit
+                            active_preset = runtime_mode["preset"]
+                            if active_preset != "VOLATILITY_BREAKOUT":
+                                ind = indicators.get_indicators(sym)
+                                candles = indicators.get_cached_candles(sym)
+                                should_enter, _reason = evaluate_strategy_signal(
+                                    preset=active_preset,
+                                    candles=candles,
+                                    indicators=ind,
+                                    recent_gain_pct=eff_cfg["gain_threshold_pct"] if vol_hit else 0.0,
+                                    gain_threshold_pct=eff_cfg["gain_threshold_pct"],
+                                    max_rsi_entry=eff_cfg["max_rsi_entry"],
+                                )
+
+                            if not should_enter:
+                                continue
+
+                            ind = indicators.get_indicators(sym)
+                            if ind["rsi14"] > eff_cfg["max_rsi_entry"]:
+                                system_state.log(f"[RISK] Skip {sym}: RSI overbought ({ind['rsi14']})")
+                                continue
+
+                            if eff_cfg["trailing_buy_enabled"]:
+                                watch = trailing_buy_tracker.arm(
+                                    symbol=sym,
+                                    trigger_price=mid,
+                                    reason=f"{runtime_mode['preset']} signal",
+                                    rebound_pct=eff_cfg["trailing_buy_rebound_pct"],
+                                    timeout_sec=eff_cfg["trailing_buy_timeout_sec"],
+                                )
+                                system_state.log(
+                                    f"[TRAILING_BUY] Watch aktif {sym} @ {mid:.4f} (rebound >= {watch['rebound_pct']}% -> target {watch['rebound_target_price']})."
+                                )
+                                continue
+                            execute_buy_now = True
+
+                        if execute_buy_now:
+                            ind = indicators.get_indicators(sym)
+                            sizing = compute_adaptive_order_quote(
+                                mode=runtime_mode["sizing"],
+                                fixed_quote_usdt=eff_cfg["quote_order_usdt"],
+                                balance_usdt=max(float(system_state.balance_usdt), eff_cfg["quote_order_usdt"]),
+                                price=mid,
+                                atr14=float(ind.get("atr14", 0.0)),
+                                risk_per_trade_pct=risk_per_trade_pct,
+                                atr_stop_multiplier=atr_stop_multiplier,
+                            )
+                            quote_usdt = max(10.0, float(sizing["quote_usdt"]))
+                            system_state.in_flight_notional_usdt += quote_usdt
+                            try:
+                                buy_cid = build_client_order_id("vol_", sym)
+                                buy_res = speed_engine.place_fast_market_buy(
+                                    sym, quote_usdt, new_client_order_id=buy_cid
+                                )
+                                buy_oid, exec_qty, avg_fill = speed_engine.parse_fill(buy_res, mid)
+                            finally:
+                                system_state.in_flight_notional_usdt = max(
+                                    0.0, system_state.in_flight_notional_usdt - quote_usdt
+                                )
+
+                            if exec_qty <= 0:
+                                continue
+
+                            db.record_order(
+                                buy_oid, sym, "BUY", avg_fill, exec_qty, "FILLED", client_order_id=buy_cid
+                            )
+                            tp_price = avg_fill * (1.0 + eff_cfg["take_profit_pct"] / 100.0)
+                            tp_oid = None
+                            if not eff_cfg["grid_take_profit_enabled"]:
+                                tp_cid = build_client_order_id("tp_", sym)
+                                tp_res = speed_engine.place_fast_limit_sell(
+                                    sym, exec_qty, tp_price, new_client_order_id=tp_cid
+                                )
+                                tp_oid = int(tp_res.get("orderId", 0))
+                                executor.register_order(tp_res, sym, "SELL", tp_price, exec_qty, client_order_id=tp_cid)
+
+                            pos = trailing.open_position(
+                                sym,
+                                avg_fill,
+                                exec_qty,
+                                tp_price,
+                                tp_oid,
+                                trailing_pct=eff_cfg["trailing_stop_pct"],
+                                initial_quantity=exec_qty,
+                                executed_grid_steps=[],
+                                realized_partial_pnl_usdt=0.0,
+                            )
+                            db.upsert_position(
+                                sym,
+                                avg_fill,
+                                exec_qty,
+                                avg_fill,
+                                pos.stop_price,
+                                tp_price,
+                                tp_oid,
+                                initial_quantity=exec_qty,
+                                executed_grid_steps=[],
+                                realized_partial_pnl_usdt=0.0,
+                            )
+                            symbol_queue.mark_order_confirmed(sym, post_confirm_cooldown_sec)
+                            await tg_bot.send_message(
+                                f"ENTRY {sym} qty={exec_qty} @ {avg_fill:.4f} | TP={tp_price:.4f} | CID={buy_cid}"
+                            )
+
+                sync_hardening_state()
+                sync_phase5_state()
                 await asyncio.sleep(0.5)
             except Exception as err:
-                logger.error("Engine loop error: %s", err)
+                classified = classify_exchange_error(err)
+                error_stats["last_code"] = classified.code
+                error_stats["last_severity"] = classified.severity
+                if classified.severity == "TRANSIENT":
+                    error_stats["transient_count"] += 1
+                    logger.warning("Transient engine error [%s]: %s", classified.code, err)
+                else:
+                    error_stats["fatal_count"] += 1
+                    logger.error("Fatal engine error [%s]: %s", classified.code, err)
+                    if classified.should_alert_telegram:
+                        await tg_bot.send_message(f"ALERT Engine [{classified.code}]: {classified.message}")
+                sync_hardening_state()
                 await asyncio.sleep(2.0)
 
     asyncio.create_task(trading_loop())

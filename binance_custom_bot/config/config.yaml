@@ -23,12 +23,31 @@ strategy:
   trailing_stop_pct: 1.5
   orphan_timeout_seconds: 90.0
   fee_rate_pct: 0.1
+  trailing_buy:
+    enabled: false
+    rebound_pct: 0.35
+    timeout_seconds: 120
+  grid_take_profit:
+    enabled: false
+    steps:
+      - step_index: 1
+        target_gain_pct: 2.0
+        sell_share_pct: 35.0
+      - step_index: 2
+        target_gain_pct: 3.5
+        sell_share_pct: 35.0
+      - step_index: 3
+        target_gain_pct: 5.5
+        sell_share_pct: 30.0
+  symbol_overrides: {}
 
 risk_guardrails:
   max_concurrent_positions: 3
   max_daily_loss_usdt: 150.0
   max_spread_bps: 25.0
   max_rsi_entry: 78.0
+  api_weight_limit_pct: 80
+  post_confirm_cooldown_seconds: 5
 
 protections:
   cooldown_enabled: true

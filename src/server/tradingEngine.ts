@@ -7,6 +7,7 @@ import type {
   BacktestResult,
   BotConfig,
   CandlePoint,
+  ExchangeHardeningSnapshot,
   ExecutionMode,
   HealthReadinessResponse,
   LogEntry,
@@ -15,13 +16,13 @@ import type {
   PerformanceSummary,
   ProtectionsSnapshot,
   ReconciliationReport,
+  SymbolConfigOverride,
   SymbolTicker,
   SystemSnapshot,
   TrackedOrder,
   ValidationIssue,
 } from '../types/trading';
 import {
-  DEFAULT_EXCHANGE_FILTERS,
   LocalOrderBook,
   VolatilityDetector,
   computeAdaptiveOrderQuote,
@@ -33,6 +34,18 @@ import {
 } from '../engine/tradingLogic';
 import { computePerformanceAnalytics, tradesToCsv } from '../engine/analytics';
 import { runBacktest, runBacktestComparison } from '../engine/backtester';
+import {
+  DEFAULT_GRID_SELL_STEPS,
+  TrailingBuyTracker,
+  evaluateGridTakeProfit,
+  resolveEffectiveSymbolConfig,
+  validateSymbolOverride,
+} from '../engine/executionStrategies';
+import {
+  SymbolExecutionQueue,
+  classifyExchangeError,
+  type ErrorStatsSnapshot,
+} from '../engine/hardening';
 import { formatPrometheusMetrics } from '../engine/metrics';
 import { DEFAULT_PROTECTIONS_CONFIG, ProtectionManager } from '../engine/protections';
 import {
@@ -75,6 +88,14 @@ const DEFAULT_CONFIG: BotConfig = {
   maxRsiEntry: 78,
   cooldownSeconds: 180,
   feeRatePct: 0.1,
+  apiWeightLimitPct: 80,
+  postConfirmCooldownSec: 5,
+  trailingBuyEnabled: false,
+  trailingBuyReboundPct: 0.35,
+  trailingBuyTimeoutSec: 120,
+  gridTakeProfitEnabled: false,
+  gridSellSteps: DEFAULT_GRID_SELL_STEPS.map((s) => ({ ...s })),
+  symbolOverrides: {},
   executionMode: 'PAPER',
   protections: { ...DEFAULT_PROTECTIONS_CONFIG },
 };
@@ -106,6 +127,16 @@ export class TradingEngine {
   private activePositions = new Map<string, ActivePosition>();
   private inFlightEntryNotional = new Map<string, number>();
   private terminalOrders = new TerminalOrderTracker(500);
+  private symbolQueue = new SymbolExecutionQueue();
+  private trailingBuy = new TrailingBuyTracker();
+  private errorStats: ErrorStatsSnapshot = {
+    transientCount: 0,
+    fatalCount: 0,
+    lastErrorCode: null,
+    lastErrorMessage: null,
+    lastErrorSeverity: null,
+    lastErrorAt: null,
+  };
   private protections: ProtectionManager;
   private peakEquityUsdt = 10000.0;
   private lastReconciliation: ReconciliationReport | null = null;
@@ -132,6 +163,14 @@ export class TradingEngine {
           ? normalizeSymbolList(savedConfig.symbols)
           : DEFAULT_SYMBOLS,
       pairBlacklist: normalizeSymbolList(savedConfig?.pairBlacklist ?? []),
+      gridSellSteps:
+        Array.isArray(savedConfig?.gridSellSteps) && savedConfig.gridSellSteps.length > 0
+          ? savedConfig.gridSellSteps
+          : DEFAULT_GRID_SELL_STEPS.map((s) => ({ ...s })),
+      symbolOverrides:
+        savedConfig?.symbolOverrides && typeof savedConfig.symbolOverrides === 'object'
+          ? { ...savedConfig.symbolOverrides }
+          : {},
       protections: {
         ...DEFAULT_PROTECTIONS_CONFIG,
         ...(savedConfig?.protections ?? {}),
@@ -142,6 +181,7 @@ export class TradingEngine {
     this.protections.hydrateLocks(db.loadPairLocks());
 
     this.binance = new BinanceHybridClient((level, mod, msg) => this.log(level, mod, msg));
+    this.binance.setApiWeightLimitPct(this.config.apiWeightLimitPct);
     if (this.binance.hasCredentials()) {
       this.config.executionMode = this.binance.isTestnet() ? 'TESTNET' : 'MAINNET';
       this.binance.startWsApi();
@@ -202,6 +242,7 @@ export class TradingEngine {
   }
 
   public start(): void {
+    void this.refreshExchangeFilters(true);
     void this.fetchBinanceHistoricalKlines();
     void this.reconcileExchangeState('StartupSync');
     this.connectBinancePublicStream();
@@ -215,12 +256,48 @@ export class TradingEngine {
     }, 1000);
   }
 
+  public async refreshExchangeFilters(force = false): Promise<{
+    updated: number;
+    snapshot: ExchangeHardeningSnapshot['exchangeFilters'];
+  }> {
+    const updated = await this.binance.refreshExchangeFilters(this.getActiveUniverseSymbols(), force);
+    const snapshot = this.binance.getExchangeFilterSnapshot(this.getActiveUniverseSymbols());
+    if (updated > 0) this.broadcast();
+    return { updated, snapshot };
+  }
+
+  private handleExchangeError(module: string, context: string, err: unknown): void {
+    const classified = classifyExchangeError(err);
+    this.errorStats.lastErrorCode = classified.code;
+    this.errorStats.lastErrorMessage = classified.message.slice(0, 180);
+    this.errorStats.lastErrorSeverity = classified.severity;
+    this.errorStats.lastErrorAt = Date.now();
+
+    if (classified.severity === 'TRANSIENT') {
+      this.errorStats.transientCount += 1;
+      this.log(
+        'WARN',
+        module,
+        `[TRANSIENT/${classified.code}] ${context}: ${classified.message} (notifikasi Telegram diredam, retry otomatis).`
+      );
+      return;
+    }
+
+    this.errorStats.fatalCount += 1;
+    const msg = `[FATAL/${classified.code}] ${context}: ${classified.message}`;
+    this.log('ERROR', module, msg);
+    if (classified.shouldAlertTelegram) {
+      void this.telegram.sendAlert(`ALERT ${module}\n${msg}`);
+    }
+  }
+
   private async fetchBinanceHistoricalKlines(): Promise<void> {
     await Promise.all(
       this.config.symbols.map(async (sym) => {
         try {
           const url = `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(sym)}&interval=1m&limit=80`;
           const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+          this.binance.recordPublicResponseWeight(res);
           if (!res.ok) return;
           const rows = (await res.json()) as Array<Array<string | number>>;
           if (!Array.isArray(rows) || rows.length < 10) return;
@@ -393,12 +470,7 @@ export class TradingEngine {
   }
 
   private seedOrderBookAround(book: LocalOrderBook, midPrice: number): void {
-    const filter = DEFAULT_EXCHANGE_FILTERS[book.symbol] ?? {
-      symbol: book.symbol,
-      tickSize: 0.01,
-      stepSize: 0.001,
-      minNotional: 5,
-    };
+    const filter = this.binance.getSymbolFilter(book.symbol);
     const spreadHalf = Math.max(filter.tickSize, midPrice * 0.00015);
     const bids: Array<[number, number]> = [];
     const asks: Array<[number, number]> = [];
@@ -559,12 +631,7 @@ export class TradingEngine {
 
       const lastClose = series[series.length - 1].close;
       const pctMove = (Math.random() - 0.494) * 0.0028;
-      const filter = DEFAULT_EXCHANGE_FILTERS[sym] ?? {
-        symbol: sym,
-        tickSize: 0.01,
-        stepSize: 0.001,
-        minNotional: 5,
-      };
+      const filter = this.binance.getSymbolFilter(sym);
       const nextPrice = Math.max(
         filter.tickSize * 10,
         formatOrderPrice(lastClose * (1 + pctMove), filter.tickSize)
@@ -588,35 +655,62 @@ export class TradingEngine {
     // 2. Monitor open positions (Take-Profit fills & UBTSL Trailing Stop-Loss)
     await this.evaluateOpenPositions();
 
-    // 3. Scan volatility signals if engine is active and circuit breaker not tripped
+    // 3. Scan volatility signals & Trailing Buy watches if engine is active
     for (const sym of this.getActiveUniverseSymbols()) {
       const book = this.books.get(sym);
       if (!book) continue;
       const depth = book.getSnapshot(5);
       if (depth.midPrice <= 0) continue;
 
+      const effCfg = resolveEffectiveSymbolConfig(this.config, sym);
+
+      // Evaluate armed Trailing Buy watch first
+      const tbDecision = this.trailingBuy.evaluateTick(sym, depth.midPrice, now);
+      if (tbDecision.action === 'TRIGGER_BUY' && tbDecision.watch) {
+        if (
+          this.isRunning &&
+          !this.circuitBreakerTripped &&
+          !this.config.pairBlacklist.includes(sym) &&
+          !this.protections.findActiveLock(sym, now)
+        ) {
+          this.log(
+            'SIGNAL',
+            'TrailingBuy',
+            `Rebound terkonfirmasi pada ${sym} @ ${depth.midPrice} (dasar ${tbDecision.watch.lowestPrice} +${tbDecision.watch.reboundPct}%). Mengeksekusi BUY...`
+          );
+          await this.attemptMomentumEntry(sym, depth.midPrice, depth.spreadBps, 'AUTO_SCREENER');
+        }
+        continue;
+      } else if (tbDecision.action === 'EXPIRED' && tbDecision.watch) {
+        this.log(
+          'INFO',
+          'TrailingBuy',
+          `Pantauan Trailing Buy ${sym} berakhir (${tbDecision.reason ?? 'TIMEOUT'}).`
+        );
+      }
+
       const res = this.detector.registerTick(
         sym,
         depth.midPrice,
         now,
-        this.config.gainThresholdPct,
-        this.config.rollingWindowSec,
-        this.config.cooldownSeconds
+        effCfg.gainThresholdPct,
+        effCfg.rollingWindowSec,
+        effCfg.cooldownSeconds
       );
       this.change5m.set(sym, Number(res.gainPct.toFixed(2)));
 
       const series = this.candles.get(sym) ?? [];
       const indicators = computeIndicators(series);
       const strategyEval =
-        this.config.strategyPreset === 'VOLATILITY_BREAKOUT'
-          ? { triggered: res.triggered, reason: `Lonjakan +${res.gainPct.toFixed(2)}% dalam ${this.config.rollingWindowSec}s` }
+        effCfg.strategyPreset === 'VOLATILITY_BREAKOUT'
+          ? { triggered: res.triggered, reason: `Lonjakan +${res.gainPct.toFixed(2)}% dalam ${effCfg.rollingWindowSec}s` }
           : evaluateStrategySignal({
-              preset: this.config.strategyPreset,
+              preset: effCfg.strategyPreset,
               candles: series,
               indicators,
               recentGainPct: res.gainPct,
-              gainThresholdPct: this.config.gainThresholdPct,
-              maxRsiEntry: this.config.maxRsiEntry,
+              gainThresholdPct: effCfg.gainThresholdPct,
+              maxRsiEntry: effCfg.maxRsiEntry,
             });
 
       if (
@@ -624,14 +718,32 @@ export class TradingEngine {
         this.isRunning &&
         !this.circuitBreakerTripped &&
         !this.config.pairBlacklist.includes(sym) &&
-        !this.protections.findActiveLock(sym, now)
+        !this.protections.findActiveLock(sym, now) &&
+        !this.activePositions.has(sym) &&
+        !this.inFlightEntryNotional.has(sym)
       ) {
-        this.log(
-          'SIGNAL',
-          'StrategyScreener',
-          `Sinyal [${this.config.strategyPreset}] pada ${sym}: ${strategyEval.reason} @ ${depth.midPrice}.`
-        );
-        await this.attemptMomentumEntry(sym, depth.midPrice, depth.spreadBps, 'AUTO_SCREENER');
+        if (effCfg.trailingBuyEnabled) {
+          const watch = this.trailingBuy.arm({
+            symbol: sym,
+            triggerPrice: depth.midPrice,
+            reason: strategyEval.reason,
+            reboundPct: effCfg.trailingBuyReboundPct,
+            timeoutSec: effCfg.trailingBuyTimeoutSec,
+            nowMs: now,
+          });
+          this.log(
+            'SIGNAL',
+            'TrailingBuy',
+            `Trailing Buy aktif untuk ${sym} @ ${depth.midPrice} (target rebound ${watch.reboundTargetPrice}, batas ${effCfg.trailingBuyTimeoutSec}d).`
+          );
+        } else {
+          this.log(
+            'SIGNAL',
+            'StrategyScreener',
+            `Sinyal [${effCfg.strategyPreset}] pada ${sym}: ${strategyEval.reason} @ ${depth.midPrice}.`
+          );
+          await this.attemptMomentumEntry(sym, depth.midPrice, depth.spreadBps, 'AUTO_SCREENER');
+        }
       }
     }
 
@@ -725,7 +837,7 @@ export class TradingEngine {
           });
         } catch (err) {
           order.status = 'OPEN';
-          this.log('ERROR', 'OrphanReconciler', `Gagal membatalkan order #${orderId}: ${(err as Error).message}`);
+          this.handleExchangeError('OrphanReconciler', `Gagal membatalkan order #${orderId}`, err);
         }
       }
     }
@@ -739,13 +851,16 @@ export class TradingEngine {
       const currentPrice = snap.bestBid > 0 ? snap.bestBid : snap.midPrice;
       if (currentPrice <= 0) continue;
 
+      const effCfg = resolveEffectiveSymbolConfig(this.config, sym);
+      const filter = this.binance.getSymbolFilter(sym);
+
       const trail = evaluateTrailingStop({
         entryPrice: pos.entryPrice,
         currentPrice,
         highestPrice: pos.highestPrice,
-        trailingStopPct: this.config.trailingStopPct,
+        trailingStopPct: effCfg.trailingStopPct,
         quantity: pos.quantity,
-        feeRatePct: this.config.feeRatePct,
+        feeRatePct: effCfg.feeRatePct,
       });
 
       pos.currentPrice = currentPrice;
@@ -755,12 +870,103 @@ export class TradingEngine {
       pos.unrealizedPnlPct = Number(trail.netPnlPct.toFixed(2));
       this.db.savePosition(pos);
 
-      if (currentPrice >= pos.takeProfitPrice) {
+      if (effCfg.gridTakeProfitEnabled && effCfg.gridSellSteps.length > 0) {
+        const gridEval = evaluateGridTakeProfit({
+          entryPrice: pos.entryPrice,
+          currentPrice,
+          initialQuantity: pos.initialQuantity ?? pos.quantity,
+          remainingQuantity: pos.quantity,
+          executedSteps: pos.executedGridSteps ?? [],
+          steps: effCfg.gridSellSteps,
+          feeRatePct: effCfg.feeRatePct,
+          minNotionalUsdt: filter.minNotional,
+        });
+        if (gridEval.shouldSell && gridEval.stepIndex !== null) {
+          if (gridEval.isFinalExit) {
+            await this.closePosition(sym, currentPrice, 'TAKE_PROFIT_FILLED');
+          } else {
+            await this.executePartialGridSell(sym, currentPrice, gridEval.sellQuantity, gridEval.stepIndex);
+          }
+          continue;
+        }
+      } else if (currentPrice >= pos.takeProfitPrice) {
         await this.closePosition(sym, currentPrice, 'TAKE_PROFIT_FILLED');
-      } else if (trail.shouldExit) {
+        continue;
+      }
+
+      if (trail.shouldExit) {
         await this.closePosition(sym, currentPrice, 'TRAILING_STOP_TRIGGERED');
       }
     }
+  }
+
+  private async executePartialGridSell(
+    symbol: string,
+    exitPrice: number,
+    sellQuantity: number,
+    stepIndex: number
+  ): Promise<void> {
+    const sym = symbol.toUpperCase();
+    await this.symbolQueue.runExclusive(sym, async () => {
+      const pos = this.activePositions.get(sym);
+      if (!pos) return;
+      const doneSteps = pos.executedGridSteps ?? [];
+      if (doneSteps.includes(stepIndex)) return;
+
+      const qtyToSell = Math.min(pos.quantity, sellQuantity);
+      if (qtyToSell <= 0) return;
+
+      const sellCid = buildClientOrderId('tp', sym);
+      try {
+        const sellFill = await this.binance.placeMarketSell(
+          sym,
+          qtyToSell,
+          exitPrice,
+          this.config.executionMode,
+          sellCid
+        );
+        this.terminalOrders.markTerminal(sellFill.orderId, sellFill.clientOrderId);
+
+        const actualQty = Math.min(pos.quantity, sellFill.executedQty);
+        const shareRatio = pos.quantity > 0 ? actualQty / pos.quantity : 1;
+        const costBasis = Number((pos.quoteSpent * shareRatio).toFixed(4));
+        const sellFee = Number((sellFill.quoteTotal * (this.config.feeRatePct / 100)).toFixed(4));
+        const entryFeeShare = Number((costBasis * (this.config.feeRatePct / 100)).toFixed(4));
+        const partialPnl = Number((sellFill.quoteTotal - costBasis - sellFee - entryFeeShare).toFixed(2));
+
+        this.balanceUsdt = Number((this.balanceUsdt + sellFill.quoteTotal - sellFee).toFixed(2));
+        this.dailyPnlUsdt = Number((this.dailyPnlUsdt + partialPnl).toFixed(2));
+        this.totalFeesUsdt = Number((this.totalFeesUsdt + sellFee).toFixed(4));
+
+        pos.quantity = Number(Math.max(0, pos.quantity - actualQty).toFixed(8));
+        pos.quoteSpent = Number(Math.max(0, pos.quoteSpent - costBasis).toFixed(2));
+        pos.executedGridSteps = [...doneSteps, stepIndex];
+        pos.realizedPartialPnlUsdt = Number(((pos.realizedPartialPnlUsdt ?? 0) + partialPnl).toFixed(2));
+        this.db.savePosition(pos);
+
+        this.db.recordTrade({
+          orderId: sellFill.orderId,
+          clientOrderId: sellFill.clientOrderId,
+          symbol: sym,
+          side: 'SELL',
+          price: sellFill.avgPrice,
+          quantity: actualQty,
+          feeUsdt: sellFee,
+          pnlUsdt: partialPnl,
+          status: `GRID_TP_STEP_${stepIndex}`,
+          transport: sellFill.transport,
+          timestamp: Date.now(),
+        });
+
+        this.symbolQueue.markOrderConfirmed(sym, this.config.postConfirmCooldownSec);
+        const msg = `GRID TP Step #${stepIndex} ${sym} | Jual parsial ${actualQty} @ ${sellFill.avgPrice} | PnL: ${partialPnl >= 0 ? '+' : ''}${partialPnl.toFixed(2)} USDT | Sisa qty: ${pos.quantity}`;
+        this.log('EXEC', 'GridTakeProfit', msg);
+        void this.telegram.sendAlert(msg);
+        this.broadcast();
+      } catch (err) {
+        this.handleExchangeError('GridTakeProfit', `Gagal jual parsial Step #${stepIndex} ${sym}`, err);
+      }
+    });
   }
 
   public async attemptMomentumEntry(
@@ -770,19 +976,45 @@ export class TradingEngine {
     triggerSource: 'AUTO_SCREENER' | 'MANUAL_SIMULATION'
   ): Promise<{ ok: boolean; message: string }> {
     const sym = symbol.toUpperCase();
+    return this.symbolQueue.runExclusive(sym, () =>
+      this.attemptMomentumEntryUnlocked(sym, midPrice, spreadBps, triggerSource)
+    );
+  }
+
+  private async attemptMomentumEntryUnlocked(
+    sym: string,
+    midPrice: number,
+    spreadBps: number,
+    triggerSource: 'AUTO_SCREENER' | 'MANUAL_SIMULATION'
+  ): Promise<{ ok: boolean; message: string }> {
+    const apiWeight = this.binance.getApiWeightStatus();
+    if (apiWeight.throttled) {
+      const reason = `API Weight Guard aktif (${apiWeight.usedWeight1m}/${apiWeight.maxWeight1m}, ${apiWeight.utilizationPct}% >= ${apiWeight.limitPct}%). Entry baru ditahan sementara.`;
+      this.log('WARN', 'ApiWeightGuard', `Entry ${sym} ditahan: ${reason}`);
+      return { ok: false, message: reason };
+    }
+
+    const syncCooldownRem = this.symbolQueue.getCooldownRemainingSec(sym);
+    if (syncCooldownRem > 0) {
+      const reason = `Jeda sinkronisasi pasca-order untuk ${sym} masih aktif (${syncCooldownRem}d tersisa).`;
+      this.log('WARN', 'SymbolQueue', reason);
+      return { ok: false, message: reason };
+    }
+
+    const effCfg = resolveEffectiveSymbolConfig(this.config, sym);
     const ind = computeIndicators(this.candles.get(sym) ?? []);
     const isBlacklisted = this.config.pairBlacklist.includes(sym);
     const activeLock = this.protections.findActiveLock(sym);
     const { inFlightOrderCount, inFlightNotionalUsdt } = this.getInFlightMetrics();
 
     const risk = evaluateRiskGuardrails({
-      config: this.config,
+      config: effCfg,
       dailyPnlUsdt: this.dailyPnlUsdt,
       activePositionCount: this.activePositions.size,
       alreadyHasSymbolPosition: this.activePositions.has(sym) || this.inFlightEntryNotional.has(sym),
       balanceUsdt: this.balanceUsdt,
       spreadBps,
-      rsi14: triggerSource === 'MANUAL_SIMULATION' ? Math.min(ind.rsi14, this.config.maxRsiEntry - 1) : ind.rsi14,
+      rsi14: triggerSource === 'MANUAL_SIMULATION' ? Math.min(ind.rsi14, effCfg.maxRsiEntry - 1) : ind.rsi14,
       isBlacklisted,
       activeLockReason: activeLock ? `${activeLock.reason} (${activeLock.symbol})` : null,
       inFlightOrderCount,
@@ -790,7 +1022,7 @@ export class TradingEngine {
     });
 
     if (!risk.allowed) {
-      if (this.dailyPnlUsdt <= -Math.abs(this.config.maxDailyLossUsdt)) {
+      if (this.dailyPnlUsdt <= -Math.abs(effCfg.maxDailyLossUsdt)) {
         this.circuitBreakerTripped = true;
         this.isRunning = false;
       }
@@ -799,13 +1031,13 @@ export class TradingEngine {
     }
 
     const sizing = computeAdaptiveOrderQuote({
-      mode: this.config.positionSizingMode,
-      fixedQuoteUsdt: this.config.quoteOrderUsdt,
+      mode: effCfg.positionSizingMode,
+      fixedQuoteUsdt: effCfg.quoteOrderUsdt,
       balanceUsdt: this.balanceUsdt,
       price: midPrice,
       atr14: ind.atr14,
-      riskPerTradePct: this.config.riskPerTradePct,
-      atrStopMultiplier: this.config.atrStopMultiplier,
+      riskPerTradePct: effCfg.riskPerTradePct,
+      atrStopMultiplier: effCfg.atrStopMultiplier,
     });
     const orderQuoteUsdt = Math.max(10, sizing.quoteUsdt);
 
@@ -852,51 +1084,68 @@ export class TradingEngine {
         timestamp: Date.now(),
       });
 
-      // Place GTC Limit Take-Profit using actual executedQty and semantic CID
-      const tpPrice = buyFill.avgPrice * (1 + this.config.takeProfitPct / 100);
-      const tpCid = buildClientOrderId('tp', sym);
-      const tpOrder = await this.binance.placeLimitSell(
-        sym,
-        buyFill.executedQty,
-        tpPrice,
-        this.config.executionMode,
-        tpCid
+      let takeProfitPrice = Number(
+        (buyFill.avgPrice * (1 + effCfg.takeProfitPct / 100)).toFixed(sym === 'XRPUSDT' ? 4 : 2)
       );
+      let takeProfitOrderId: number | null = null;
+      let tpSummary = '';
 
-      const tracked: TrackedOrder = {
-        orderId: tpOrder.orderId,
-        clientOrderId: tpOrder.clientOrderId,
-        originLabel: describeClientOrderId(tpOrder.clientOrderId),
-        symbol: sym,
-        side: 'SELL',
-        type: 'LIMIT',
-        price: tpOrder.avgPrice,
-        quantity: tpOrder.executedQty,
-        status: 'OPEN',
-        transport: tpOrder.transport,
-        createdAt: Date.now(),
-        timeoutSeconds: this.config.orphanTimeoutSec,
-      };
-      if (!this.terminalOrders.isTerminal(tracked.orderId, tracked.clientOrderId)) {
-        this.trackedOrders.set(tracked.orderId, tracked);
+      if (effCfg.gridTakeProfitEnabled && effCfg.gridSellSteps.length > 0) {
+        const maxGridPct = Math.max(...effCfg.gridSellSteps.map((s) => s.targetGainPct));
+        takeProfitPrice = Number(
+          (buyFill.avgPrice * (1 + maxGridPct / 100)).toFixed(sym === 'XRPUSDT' ? 4 : 2)
+        );
+        tpSummary = `Grid TP ${effCfg.gridSellSteps.length} level (maks +${maxGridPct}%)`;
+      } else {
+        // Place GTC Limit Take-Profit using actual executedQty and semantic CID
+        const tpPrice = buyFill.avgPrice * (1 + effCfg.takeProfitPct / 100);
+        const tpCid = buildClientOrderId('tp', sym);
+        const tpOrder = await this.binance.placeLimitSell(
+          sym,
+          buyFill.executedQty,
+          tpPrice,
+          this.config.executionMode,
+          tpCid
+        );
+
+        const tracked: TrackedOrder = {
+          orderId: tpOrder.orderId,
+          clientOrderId: tpOrder.clientOrderId,
+          originLabel: describeClientOrderId(tpOrder.clientOrderId),
+          symbol: sym,
+          side: 'SELL',
+          type: 'LIMIT',
+          price: tpOrder.avgPrice,
+          quantity: tpOrder.executedQty,
+          status: 'OPEN',
+          transport: tpOrder.transport,
+          createdAt: Date.now(),
+          timeoutSeconds: effCfg.orphanTimeoutSec,
+        };
+        if (!this.terminalOrders.isTerminal(tracked.orderId, tracked.clientOrderId)) {
+          this.trackedOrders.set(tracked.orderId, tracked);
+        }
+        takeProfitPrice = tracked.price;
+        takeProfitOrderId = tracked.orderId;
+        tpSummary = `TP Limit #${tracked.orderId} @ ${tracked.price}`;
+
+        this.db.recordTrade({
+          orderId: tracked.orderId,
+          clientOrderId: tracked.clientOrderId,
+          symbol: sym,
+          side: 'SELL',
+          price: tracked.price,
+          quantity: tracked.quantity,
+          feeUsdt: 0,
+          pnlUsdt: null,
+          status: 'OPEN',
+          transport: tracked.transport,
+          timestamp: Date.now(),
+        });
       }
 
-      this.db.recordTrade({
-        orderId: tracked.orderId,
-        clientOrderId: tracked.clientOrderId,
-        symbol: sym,
-        side: 'SELL',
-        price: tracked.price,
-        quantity: tracked.quantity,
-        feeUsdt: 0,
-        pnlUsdt: null,
-        status: 'OPEN',
-        transport: tracked.transport,
-        timestamp: Date.now(),
-      });
-
       const trailingStopPrice = Number(
-        (buyFill.avgPrice * (1 - this.config.trailingStopPct / 100)).toFixed(sym === 'XRPUSDT' ? 4 : 2)
+        (buyFill.avgPrice * (1 - effCfg.trailingStopPct / 100)).toFixed(sym === 'XRPUSDT' ? 4 : 2)
       );
       const pos: ActivePosition = {
         id: crypto.randomUUID(),
@@ -904,26 +1153,31 @@ export class TradingEngine {
         entryPrice: buyFill.avgPrice,
         currentPrice: buyFill.avgPrice,
         quantity: buyFill.executedQty,
+        initialQuantity: buyFill.executedQty,
         quoteSpent: buyFill.quoteTotal,
         highestPrice: buyFill.avgPrice,
         trailingStopPrice,
-        takeProfitPrice: tracked.price,
-        takeProfitOrderId: tracked.orderId,
+        takeProfitPrice,
+        takeProfitOrderId,
+        executedGridSteps: [],
+        realizedPartialPnlUsdt: 0,
         unrealizedPnlUsdt: -Number((buyFee * 2).toFixed(2)),
-        unrealizedPnlPct: -Number((this.config.feeRatePct * 2).toFixed(2)),
+        unrealizedPnlPct: -Number((effCfg.feeRatePct * 2).toFixed(2)),
         openedAt: Date.now(),
       };
       this.activePositions.set(sym, pos);
       this.db.savePosition(pos);
 
-      const summary = `[${buyFill.transport}] BUY ${buyFill.executedQty} ${sym} @ ${buyFill.avgPrice} (${buyFill.clientOrderId}) | TP Limit #${tracked.orderId} @ ${tracked.price} | Trail SL @ ${trailingStopPrice}`;
+      this.symbolQueue.markOrderConfirmed(sym, this.config.postConfirmCooldownSec);
+
+      const summary = `[${buyFill.transport}] BUY ${buyFill.executedQty} ${sym} @ ${buyFill.avgPrice} (${buyFill.clientOrderId}) | ${tpSummary} | Trail SL @ ${trailingStopPrice}`;
       this.log('EXEC', 'Execution', summary);
       void this.telegram.sendAlert(`ENTRY ${sym}\n${summary}`);
       this.broadcast();
       return { ok: true, message: summary };
     } catch (err) {
+      this.handleExchangeError('Execution', `Eksekusi beli ${sym} gagal`, err);
       const msg = `Eksekusi beli ${sym} gagal: ${(err as Error).message}`;
-      this.log('ERROR', 'Execution', msg);
       return { ok: false, message: msg };
     } finally {
       this.inFlightEntryNotional.delete(sym);
@@ -936,6 +1190,16 @@ export class TradingEngine {
     reason: 'TAKE_PROFIT_FILLED' | 'TRAILING_STOP_TRIGGERED' | 'FORCE_SELL' | 'PANIC_EXIT'
   ): Promise<string> {
     const sym = symbol.toUpperCase();
+    return this.symbolQueue.runExclusive(sym, () =>
+      this.closePositionUnlocked(sym, exitPrice, reason)
+    );
+  }
+
+  private async closePositionUnlocked(
+    sym: string,
+    exitPrice: number,
+    reason: 'TAKE_PROFIT_FILLED' | 'TRAILING_STOP_TRIGGERED' | 'FORCE_SELL' | 'PANIC_EXIT'
+  ): Promise<string> {
     const pos = this.activePositions.get(sym);
     if (!pos) return `Tidak ada posisi aktif pada ${sym}.`;
 
@@ -1020,6 +1284,8 @@ export class TradingEngine {
       timestamp: Date.now(),
     });
 
+    this.symbolQueue.markOrderConfirmed(sym, this.config.postConfirmCooldownSec);
+
     const msg = `EXIT ${sym} (${reason}) | Qty ${sellFill.executedQty} @ ${sellFill.avgPrice} [${sellFill.clientOrderId}] | Net PnL: ${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(2)} USDT`;
     this.log('EXEC', 'PositionManager', msg);
     void this.telegram.sendAlert(msg);
@@ -1060,39 +1326,44 @@ export class TradingEngine {
   }
 
   public async cancelTrackedOrder(orderId: number): Promise<{ ok: boolean; message: string }> {
-    const order = this.trackedOrders.get(orderId);
-    if (!order) return { ok: false, message: `Order #${orderId} tidak ditemukan.` };
-    order.status = 'CANCEL_IN_FLIGHT';
-    const cancelRes = await this.binance.cancelOrder(
-      order.symbol,
-      orderId,
-      this.config.executionMode,
-      order.clientOrderId
-    );
-    this.terminalOrders.markTerminal(orderId, order.clientOrderId);
-    this.trackedOrders.delete(orderId);
-    const pos = this.activePositions.get(order.symbol);
-    if (pos && pos.takeProfitOrderId === orderId) {
-      pos.takeProfitOrderId = null;
-      this.db.savePosition(pos);
-    }
-    this.db.recordTrade({
-      orderId,
-      clientOrderId: order.clientOrderId,
-      symbol: order.symbol,
-      side: order.side,
-      price: order.price,
-      quantity: order.quantity,
-      feeUsdt: 0,
-      pnlUsdt: null,
-      status: 'CANCELED_MANUAL',
-      transport: cancelRes.transport,
-      timestamp: Date.now(),
+    const existing = this.trackedOrders.get(orderId);
+    if (!existing) return { ok: false, message: `Order #${orderId} tidak ditemukan.` };
+    return this.symbolQueue.runExclusive(existing.symbol, async () => {
+      const order = this.trackedOrders.get(orderId);
+      if (!order) return { ok: false, message: `Order #${orderId} sudah selesai atau dibatalkan.` };
+      order.status = 'CANCEL_IN_FLIGHT';
+      const cancelRes = await this.binance.cancelOrder(
+        order.symbol,
+        orderId,
+        this.config.executionMode,
+        order.clientOrderId
+      );
+      this.terminalOrders.markTerminal(orderId, order.clientOrderId);
+      this.trackedOrders.delete(orderId);
+      const pos = this.activePositions.get(order.symbol);
+      if (pos && pos.takeProfitOrderId === orderId) {
+        pos.takeProfitOrderId = null;
+        this.db.savePosition(pos);
+      }
+      this.db.recordTrade({
+        orderId,
+        clientOrderId: order.clientOrderId,
+        symbol: order.symbol,
+        side: order.side,
+        price: order.price,
+        quantity: order.quantity,
+        feeUsdt: 0,
+        pnlUsdt: null,
+        status: 'CANCELED_MANUAL',
+        transport: cancelRes.transport,
+        timestamp: Date.now(),
+      });
+      this.symbolQueue.markOrderConfirmed(order.symbol, this.config.postConfirmCooldownSec);
+      const msg = `Order #${orderId} [${order.clientOrderId}] (${order.symbol}) dibatalkan via ${cancelRes.transport}.`;
+      this.log('WARN', 'OrderExecutor', msg);
+      this.broadcast();
+      return { ok: true, message: msg };
     });
-    const msg = `Order #${orderId} [${order.clientOrderId}] (${order.symbol}) dibatalkan via ${cancelRes.transport}.`;
-    this.log('WARN', 'OrderExecutor', msg);
-    this.broadcast();
-    return { ok: true, message: msg };
   }
 
   public async forceSellPosition(symbol: string, source: string): Promise<string> {
@@ -1107,6 +1378,7 @@ export class TradingEngine {
 
   public async triggerPanicExit(source = 'Operator'): Promise<string> {
     this.isRunning = false;
+    this.trailingBuy.clearAll();
     this.log('ERROR', source, 'EMERGENCY PANIC EXIT: Membatalkan seluruh limit order & melikuidasi semua posisi...');
 
     let canceledCount = 0;
@@ -1194,15 +1466,74 @@ export class TradingEngine {
     }
 
     this.config = merged;
+    this.binance.setApiWeightLimitPct(merged.apiWeightLimitPct);
     this.protections.updateConfig(merged.protections);
     this.db.saveConfig(merged);
+    void this.refreshExchangeFilters(false);
     this.log(
       'INFO',
       'Config',
-      `Konfigurasi tervalidasi & disimpan: Threshold ${merged.gainThresholdPct}%, Order ${merged.quoteOrderUsdt} USDT, Trail SL ${merged.trailingStopPct}%, Blacklist ${merged.pairBlacklist.length} pair.`
+      `Konfigurasi tervalidasi & disimpan: Threshold ${merged.gainThresholdPct}%, Order ${merged.quoteOrderUsdt} USDT, Trail SL ${merged.trailingStopPct}%, Trailing Buy ${merged.trailingBuyEnabled ? 'ON' : 'OFF'}, Grid TP ${merged.gridTakeProfitEnabled ? 'ON' : 'OFF'}.`
     );
     this.broadcast();
     return { ok: true, config: merged };
+  }
+
+  public upsertSymbolOverride(
+    symbol: string,
+    override: SymbolConfigOverride
+  ): { ok: true; config: BotConfig } | { ok: false; issues: ValidationIssue[] } {
+    const sym = symbol.trim().toUpperCase();
+    const cleaned: SymbolConfigOverride = {};
+    if (override.quoteOrderUsdt !== undefined) cleaned.quoteOrderUsdt = override.quoteOrderUsdt;
+    if (override.takeProfitPct !== undefined) cleaned.takeProfitPct = override.takeProfitPct;
+    if (override.trailingStopPct !== undefined) cleaned.trailingStopPct = override.trailingStopPct;
+    if (override.gainThresholdPct !== undefined) cleaned.gainThresholdPct = override.gainThresholdPct;
+    if (override.maxRsiEntry !== undefined) cleaned.maxRsiEntry = override.maxRsiEntry;
+    if (override.trailingBuyEnabled !== undefined) cleaned.trailingBuyEnabled = Boolean(override.trailingBuyEnabled);
+    if (override.trailingBuyReboundPct !== undefined) cleaned.trailingBuyReboundPct = override.trailingBuyReboundPct;
+    if (override.gridTakeProfitEnabled !== undefined) {
+      cleaned.gridTakeProfitEnabled = Boolean(override.gridTakeProfitEnabled);
+    }
+
+    const issues = validateSymbolOverride(sym, cleaned, this.config);
+    if (issues.length > 0) return { ok: false, issues };
+
+    this.config = {
+      ...this.config,
+      symbolOverrides: {
+        ...this.config.symbolOverrides,
+        [sym]: cleaned,
+      },
+    };
+    this.db.saveConfig(this.config);
+    this.log('INFO', 'Config', `Override konfigurasi khusus pair ${sym} disimpan.`);
+    this.broadcast();
+    return { ok: true, config: this.config };
+  }
+
+  public deleteSymbolOverride(symbol: string): { removed: boolean; config: BotConfig } {
+    const sym = symbol.trim().toUpperCase();
+    if (!this.config.symbolOverrides[sym]) {
+      return { removed: false, config: this.config };
+    }
+    const nextOverrides = { ...this.config.symbolOverrides };
+    delete nextOverrides[sym];
+    this.config = { ...this.config, symbolOverrides: nextOverrides };
+    this.db.saveConfig(this.config);
+    this.log('INFO', 'Config', `Override khusus pair ${sym} dihapus (kembali ke default global).`);
+    this.broadcast();
+    return { removed: true, config: this.config };
+  }
+
+  public cancelTrailingBuyWatch(symbol: string): boolean {
+    const sym = symbol.trim().toUpperCase();
+    const removed = this.trailingBuy.cancel(sym);
+    if (removed) {
+      this.log('INFO', 'TrailingBuy', `Pantauan Trailing Buy untuk ${sym} dibatalkan oleh operator.`);
+      this.broadcast();
+    }
+    return removed;
   }
 
   private validateExecutionMode(requested?: ExecutionMode): ExecutionMode {
@@ -1214,10 +1545,12 @@ export class TradingEngine {
 
   private formatStatusText(): string {
     const prot = this.getProtections();
+    const armedCount = this.trailingBuy.listWatches().length;
     return [
       `Status Engine: ${this.isRunning ? 'AKTIF' : 'DIJEDA'}${this.circuitBreakerTripped ? ' (CIRCUIT BREAKER)' : ''}`,
       `Mode Eksekusi: ${this.config.executionMode} | Feed: ${this.marketFeedSource}`,
-      `Posisi Aktif: ${this.activePositions.size}/${this.config.maxConcurrentPositions} | Open Limit Orders: ${this.trackedOrders.size}`,
+      `Posisi Aktif: ${this.activePositions.size}/${this.config.maxConcurrentPositions} | Open Limit Orders: ${this.trackedOrders.size} | Trailing Buy Armed: ${armedCount}`,
+      `Grid TP: ${this.config.gridTakeProfitEnabled ? `AKTIF (${this.config.gridSellSteps.length} level)` : 'OFF'} | Override Pair: ${Object.keys(this.config.symbolOverrides).length}`,
       `Saldo USDT: ${this.balanceUsdt.toFixed(2)} | Daily PnL: ${this.dailyPnlUsdt >= 0 ? '+' : ''}${this.dailyPnlUsdt.toFixed(2)} USDT | Pair Locks: ${prot.locks.length}`,
     ].join('\n');
   }
@@ -1350,14 +1683,15 @@ export class TradingEngine {
     }
 
     if (ev.eventType !== 'executionReport') return;
-    const status = ev.orderStatus.toUpperCase();
-    const tracked = this.trackedOrders.get(ev.orderId);
+    await this.symbolQueue.runExclusive(ev.symbol, async () => {
+      const status = ev.orderStatus.toUpperCase();
+      const tracked = this.trackedOrders.get(ev.orderId);
 
-    if (status === 'FILLED' || status === 'CANCELED' || status === 'EXPIRED' || status === 'REJECTED') {
-      this.terminalOrders.markTerminal(ev.orderId, ev.clientOrderId, ev.eventTime);
-      if (tracked) {
-        this.trackedOrders.delete(ev.orderId);
-      }
+      if (status === 'FILLED' || status === 'CANCELED' || status === 'EXPIRED' || status === 'REJECTED') {
+        this.terminalOrders.markTerminal(ev.orderId, ev.clientOrderId, ev.eventTime);
+        if (tracked) {
+          this.trackedOrders.delete(ev.orderId);
+        }
 
       const pos = this.activePositions.get(ev.symbol);
       if (status === 'FILLED' && pos && pos.takeProfitOrderId === ev.orderId) {
@@ -1397,15 +1731,31 @@ export class TradingEngine {
         }
         this.log('WARN', 'UserStream', `[executionReport] Order #${ev.orderId} (${ev.symbol}) -> ${status}`);
       }
-      this.broadcast();
-    } else if (status === 'PARTIALLY_FILLED') {
-      this.log(
-        'INFO',
-        'UserStream',
-        `[executionReport] Order #${ev.orderId} (${ev.symbol}) PARTIALLY_FILLED (${ev.executedQty} @ ${ev.lastFilledPrice})`
-      );
-      this.broadcast();
-    }
+        this.symbolQueue.markOrderConfirmed(ev.symbol, this.config.postConfirmCooldownSec);
+        this.broadcast();
+      } else if (status === 'PARTIALLY_FILLED') {
+        this.log(
+          'INFO',
+          'UserStream',
+          `[executionReport] Order #${ev.orderId} (${ev.symbol}) PARTIALLY_FILLED (${ev.executedQty} @ ${ev.lastFilledPrice})`
+        );
+        this.broadcast();
+      }
+    });
+  }
+
+  public getHardeningSnapshot(): ExchangeHardeningSnapshot {
+    const universe = this.getActiveUniverseSymbols();
+    return {
+      apiWeight: this.binance.getApiWeightStatus(),
+      exchangeFilters: this.binance.getExchangeFilterSnapshot(universe),
+      concurrency: {
+        queuedSymbolsCount: this.symbolQueue.getQueuedSymbolCount(),
+        postConfirmCooldownSec: this.config.postConfirmCooldownSec,
+        activeConfirmCooldowns: this.symbolQueue.getActiveCooldownSymbols(),
+      },
+      errorStats: { ...this.errorStats },
+    };
   }
 
   public getHealthReadiness(wsClients = 0): HealthReadinessResponse {
@@ -1417,8 +1767,9 @@ export class TradingEngine {
     }
     const uptimeSec = Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000));
     const prot = this.getProtections();
+    const hardening = this.getHardeningSnapshot();
     return {
-      status: dbOk && !this.circuitBreakerTripped ? 'ok' : 'degraded',
+      status: dbOk && !this.circuitBreakerTripped && !hardening.apiWeight.throttled ? 'ok' : 'degraded',
       uptimeSec,
       executionMode: this.config.executionMode,
       marketFeedSource: this.marketFeedSource,
@@ -1431,6 +1782,9 @@ export class TradingEngine {
       activeLocks: prot.locks.length,
       wsClients,
       dbOk,
+      apiWeightUsed1m: hardening.apiWeight.usedWeight1m,
+      apiWeightThrottled: hardening.apiWeight.throttled,
+      exchangeFiltersCached: hardening.exchangeFilters.cachedSymbolsCount,
       serverTime: Date.now(),
     };
   }
@@ -1442,6 +1796,7 @@ export class TradingEngine {
 
   private formatHealthText(): string {
     const h = this.getHealthReadiness(0);
+    const hardening = this.getHardeningSnapshot();
     const hrs = Math.floor(h.uptimeSec / 3600);
     const mins = Math.floor((h.uptimeSec % 3600) / 60);
     const secs = h.uptimeSec % 60;
@@ -1449,6 +1804,7 @@ export class TradingEngine {
       `Kesehatan Sistem: ${h.status.toUpperCase()} | Uptime: ${hrs}j ${mins}m ${secs}d`,
       `Mode: ${h.executionMode} | Feed: ${h.marketFeedSource}`,
       `WS Execution API: ${h.wsApiConnected ? 'TERHUBUNG' : 'OFF'} | User Data Stream: ${h.userDataStreamConnected ? 'TERHUBUNG' : 'OFF (Paper/No Key)'}`,
+      `API Weight 1m: ${hardening.apiWeight.usedWeight1m}/${hardening.apiWeight.maxWeight1m} (${hardening.apiWeight.utilizationPct}%) | Filter Cache: ${hardening.exchangeFilters.cachedSymbolsCount} pair (${hardening.exchangeFilters.source})`,
       `Position Sizing: ${this.config.positionSizingMode} (Risk ${this.config.riskPerTradePct}%, ATR ${this.config.atrStopMultiplier}x) | SQLite: ${h.dbOk ? 'OK' : 'ERROR'}`,
     ].join('\n');
   }
@@ -1653,6 +2009,7 @@ export class TradingEngine {
       totalFeesUsdt: this.totalFeesUsdt,
       config: this.config,
       protections: this.protections.getSnapshot(now, ddPct),
+      hardening: this.getHardeningSnapshot(),
       analytics,
       lastReconciliation: this.lastReconciliation,
       tickers,
@@ -1660,6 +2017,7 @@ export class TradingEngine {
       candlesBySymbol,
       trackedOrders: Array.from(this.trackedOrders.values()),
       activePositions: Array.from(this.activePositions.values()),
+      trailingBuyWatches: this.trailingBuy.listWatches(now),
       tradeHistory,
       logs: [...this.logs],
       telegram: this.telegram.getStatus(),
