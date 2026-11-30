@@ -248,6 +248,32 @@ async def api_export_trades_csv(_: None = Depends(require_operator)):
     )
 
 
+@app.get("/api/v1/ops/preflight/config-drift")
+async def api_ops_config_drift(_: None = Depends(require_operator)):
+    from check_env_drift import evaluate_repo_drift
+
+    return await asyncio.to_thread(evaluate_repo_drift, BASE_DIR.parent)
+
+
+@app.post("/api/v1/ops/preflight/order-dry-run")
+async def api_ops_order_dry_run(
+    symbol: str = "BTCUSDT",
+    quote_usdt: float = 150.0,
+    ref_price: float = 92500.0,
+    tp_pct: float = 4.5,
+    _: None = Depends(require_operator),
+):
+    from order_dry_run_probe import run_order_dry_run
+
+    return await asyncio.to_thread(
+        run_order_dry_run,
+        symbol=symbol,
+        reference_price=ref_price,
+        quote_order_usdt=quote_usdt,
+        take_profit_pct=tp_pct,
+    )
+
+
 @app.post("/api/v1/backtest")
 async def api_run_backtest(payload: BacktestPayload, _: None = Depends(require_operator)):
     err_msg = _validate_backtest_payload(payload, check_preset=True)

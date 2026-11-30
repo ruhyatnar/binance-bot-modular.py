@@ -12,6 +12,14 @@ function categorizeFile(relPath: string): string {
   if (relPath.startsWith('server/')) return 'FastAPI & Telegram RPC';
   if (relPath.startsWith('webui/')) return 'WebUI SPA';
   if (
+    relPath === 'live_signed_probe.py' ||
+    relPath === 'order_dry_run_probe.py' ||
+    relPath === 'check_env_drift.py' ||
+    relPath === 'GO_LIVE.md'
+  ) {
+    return 'Pre-Flight & Go-Live';
+  }
+  if (
     relPath.startsWith('deploy/') ||
     relPath === 'Dockerfile' ||
     relPath === 'docker-compose.yml' ||

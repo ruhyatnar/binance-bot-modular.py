@@ -129,6 +129,38 @@ export function validateBotConfig(cfg: Partial<BotConfig>): ValidationIssue[] {
     });
   }
 
+  if (cfg.breakevenTriggerPct !== undefined) {
+    checkRange(issues, 'breakevenTriggerPct', cfg.breakevenTriggerPct, 0.2, 25, 'Trigger Breakeven Lock (%)');
+  }
+  if (cfg.breakevenOffsetPct !== undefined) {
+    checkRange(issues, 'breakevenOffsetPct', cfg.breakevenOffsetPct, 0, 10, 'Offset Breakeven Lock (%)');
+  }
+  if (
+    typeof cfg.breakevenTriggerPct === 'number' &&
+    typeof cfg.breakevenOffsetPct === 'number' &&
+    Number.isFinite(cfg.breakevenTriggerPct) &&
+    Number.isFinite(cfg.breakevenOffsetPct) &&
+    cfg.breakevenOffsetPct >= cfg.breakevenTriggerPct
+  ) {
+    issues.push({
+      field: 'breakevenOffsetPct',
+      message: 'Offset Breakeven Lock (%) harus lebih kecil dari Trigger Breakeven Lock (%).',
+    });
+  }
+  if (cfg.maxHoldMinutes !== undefined) {
+    checkRange(issues, 'maxHoldMinutes', cfg.maxHoldMinutes, 0, 10080, 'Time-Stop Max Hold (menit)', true);
+  }
+  if (cfg.maxPortfolioCorrelation !== undefined) {
+    checkRange(
+      issues,
+      'maxPortfolioCorrelation',
+      cfg.maxPortfolioCorrelation,
+      0.2,
+      0.99,
+      'Batas korelasi portofolio (Pearson r)'
+    );
+  }
+
   if (cfg.orphanTimeoutSec !== undefined) {
     checkRange(issues, 'orphanTimeoutSec', cfg.orphanTimeoutSec, 15, 3600, 'Orphan Timeout (detik)', true);
   }

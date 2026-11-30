@@ -3,17 +3,13 @@
 # Tanpa pin versi agar pip selalu mengunduh rilis terbaru yang kompatibel.
 # ==============================================================================
 
-# High-Speed WebSocket API, Local Orderbook Depth Cache & Trailing Engine
-unicorn-binance-suite
+# High-Speed WebSocket API & Local Orderbook Depth Cache (Opsi A — UNICORN active modules only)
 unicorn-binance-websocket-api
 unicorn-binance-local-depth-cache
-unicorn-binance-rest-api
-unicorn-binance-trailing-stop-loss
 picows
 
-# Official Binance Spot REST SDK & Historical Klines Client
+# Official Binance Spot REST SDK
 binance-sdk-spot
-python-binance
 
 # Async API Gateway, WebSockets, Validation, Auth & Telegram RPC
 fastapi

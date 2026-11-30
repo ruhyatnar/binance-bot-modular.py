@@ -1,6 +1,7 @@
 from typing import Any, Dict, List, Optional
 from core.analytics import compute_performance_analytics
 from core.protections import ProtectionManager, ProtectionsConfig
+from core.trade_policy import TradePolicyConfig, evaluate_position_exit_policy
 from strategy.indicators import compute_indicators_from_candles, evaluate_strategy_signal
 
 
@@ -19,6 +20,10 @@ def run_backtest(
     slippage_bps: float = 5.0,
     enable_protections: bool = True,
     protections_config: Optional[ProtectionsConfig] = None,
+    breakeven_lock_enabled: bool = False,
+    breakeven_trigger_pct: float = 1.2,
+    breakeven_offset_pct: float = 0.25,
+    max_hold_minutes: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Deterministic candle-by-candle historical backtest engine with preset strategies,
@@ -41,6 +46,15 @@ def run_backtest(
         )
     protections = ProtectionManager(prot_cfg)
 
+    policy = TradePolicyConfig(
+        take_profit_pct=take_profit_pct,
+        trailing_stop_pct=trailing_stop_pct,
+        breakeven_lock_enabled=bool(breakeven_lock_enabled),
+        breakeven_trigger_pct=float(breakeven_trigger_pct),
+        breakeven_offset_pct=float(breakeven_offset_pct),
+        max_hold_minutes=float(max_hold_minutes),
+    )
+
     open_pos: Optional[Dict[str, Any]] = None
     trades: List[Dict[str, Any]] = []
     audit_records: List[Dict[str, Any]] = []
@@ -54,25 +68,40 @@ def run_backtest(
         bar_ts = raw_bar_ts / 1000.0 if raw_bar_ts > 1e12 else raw_bar_ts
 
         if open_pos is not None:
-            prior_trail_stop = open_pos["highest_price"] * (1.0 - trailing_stop_pct / 100.0)
-            exit_reason = None
+            policy_eval = evaluate_position_exit_policy(
+                side="LONG",
+                entry_price=open_pos["entry_price"],
+                entry_time_sec=open_pos["entry_time"],
+                bar_time_sec=bar_ts,
+                bar_open=float(bar["open"]),
+                bar_high=float(bar["high"]),
+                bar_low=float(bar["low"]),
+                bar_close=float(bar["close"]),
+                highest_price=open_pos["highest_price"],
+                breakeven_locked=bool(open_pos.get("breakeven_locked", False)),
+                take_profit_price=open_pos["take_profit_price"],
+                policy=policy,
+                is_entry_bar=(i == open_pos.get("entry_bar_index")),
+                check_single_tp=True,
+            )
+            open_pos["highest_price"] = float(policy_eval["new_highest_price"])
+            open_pos["breakeven_locked"] = bool(policy_eval["breakeven_locked"])
+
+            exit_reason = policy_eval["exit_reason"]
             raw_exit = float(bar["close"])
 
-            if float(bar["low"]) <= prior_trail_stop:
-                exit_reason = "TRAILING_STOP"
-                raw_exit = min(float(bar["open"]), prior_trail_stop) * (1.0 - slippage_frac)
-            elif float(bar["high"]) >= open_pos["take_profit_price"]:
-                exit_reason = "TAKE_PROFIT"
-                raw_exit = open_pos["take_profit_price"] * (1.0 - slippage_frac * 0.25)
-            else:
-                open_pos["highest_price"] = max(open_pos["highest_price"], float(bar["high"]))
-                updated_trail_stop = open_pos["highest_price"] * (1.0 - trailing_stop_pct / 100.0)
-                if float(bar["close"]) <= updated_trail_stop:
-                    exit_reason = "TRAILING_STOP"
-                    raw_exit = updated_trail_stop * (1.0 - slippage_frac)
-                elif i == len(ordered) - 1:
-                    exit_reason = "END_OF_DATA"
-                    raw_exit = float(bar["close"]) * (1.0 - slippage_frac)
+            if exit_reason in ("TRAILING_STOP", "BREAKEVEN_STOP"):
+                trig = float(policy_eval["trigger_price"] or policy_eval["effective_stop_price"])
+                raw_exit = trig * (1.0 - slippage_frac)
+            elif exit_reason == "TAKE_PROFIT":
+                trig = float(policy_eval["trigger_price"] or open_pos["take_profit_price"])
+                raw_exit = trig * (1.0 - slippage_frac * 0.25)
+            elif exit_reason == "TIME_STOP":
+                trig = float(policy_eval["trigger_price"] or bar["close"])
+                raw_exit = trig * (1.0 - slippage_frac)
+            elif i == len(ordered) - 1:
+                exit_reason = "END_OF_DATA"
+                raw_exit = float(bar["close"]) * (1.0 - slippage_frac)
 
             if exit_reason:
                 gross_exit = raw_exit * open_pos["quantity"]
@@ -117,7 +146,11 @@ def run_backtest(
                     }
                 )
                 triggered_locks = protections.on_trade_closed(
-                    sym, pnl_usdt, (exit_reason == "TRAILING_STOP" and pnl_usdt < 0), dd_pct, now=bar_ts
+                    sym,
+                    pnl_usdt,
+                    (exit_reason in ("TRAILING_STOP", "BREAKEVEN_STOP", "TIME_STOP") and pnl_usdt < 0),
+                    dd_pct,
+                    now=bar_ts,
                 )
                 protection_triggers += len(triggered_locks)
                 trade_seq += 1
@@ -156,10 +189,12 @@ def run_backtest(
                 cash -= order_quote
                 open_pos = {
                     "entry_time": bar_ts,
+                    "entry_bar_index": i,
                     "entry_price": fill_price,
                     "quantity": qty,
                     "entry_fee": entry_fee,
                     "highest_price": fill_price,
+                    "breakeven_locked": False,
                     "take_profit_price": fill_price * (1.0 + take_profit_pct / 100.0),
                     "entry_reason": reason,
                 }
@@ -213,6 +248,10 @@ def run_backtest_comparison(
     slippage_bps: float = 5.0,
     enable_protections: bool = True,
     protections_config: Optional[ProtectionsConfig] = None,
+    breakeven_lock_enabled: bool = False,
+    breakeven_trigger_pct: float = 1.2,
+    breakeven_offset_pct: float = 0.25,
+    max_hold_minutes: float = 0.0,
 ) -> Dict[str, Any]:
     """Run all 3 strategy presets deterministically on the same klines and rank them."""
     rows: List[Dict[str, Any]] = []
@@ -232,6 +271,10 @@ def run_backtest_comparison(
             slippage_bps=slippage_bps,
             enable_protections=enable_protections,
             protections_config=protections_config,
+            breakeven_lock_enabled=breakeven_lock_enabled,
+            breakeven_trigger_pct=breakeven_trigger_pct,
+            breakeven_offset_pct=breakeven_offset_pct,
+            max_hold_minutes=max_hold_minutes,
         )
         perf = res["performance"]
         rows.append(

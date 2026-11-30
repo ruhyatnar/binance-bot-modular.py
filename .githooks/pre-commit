@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Pre-commit hook — mencegah commit jika kunci `.env` atau `creds.yaml`
+# mengalami drift terhadap template `.example`-nya.
+#
+# Install : npm run hooks:install  (atau: git config core.hooksPath .githooks)
+# Bypass  : git commit --no-verify
+
+set -uo pipefail
+
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+check="$root/binance_custom_bot/check_env_drift.py"
+[ -f "$check" ] || exit 0
+
+py=""
+for cand in "$root/binance_custom_bot/venv/bin/python3" python3 python; do
+  if command -v "$cand" >/dev/null 2>&1; then
+    py="$cand"
+    break
+  fi
+done
+
+if [ -z "$py" ]; then
+  echo "pre-commit: interpreter Python tidak ditemukan — config drift check dilewati." >&2
+  exit 0
+fi
+
+if ! out="$("$py" "$check" --quiet 2>&1)"; then
+  echo "" >&2
+  echo "✗ pre-commit: config drift check gagal — commit ditahan" >&2
+  echo "" >&2
+  echo "$out" | sed 's/^/    /' >&2
+  echo "" >&2
+  echo "  Sinkronkan kunci di .env.example / config/creds.yaml.example sebelum commit." >&2
+  echo "  Bypass darurat: git commit --no-verify" >&2
+  exit 1
+fi
+
+echo "✓ pre-commit: konfigurasi & template .example sinkron"
+exit 0

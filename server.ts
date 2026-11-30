@@ -299,6 +299,10 @@ async function bootstrap() {
     const feeRatePct = Number(b.feeRatePct ?? snap.config.feeRatePct);
     const slippageBps = Number(b.slippageBps ?? 5);
     const enableProtections = Boolean(b.enableProtections ?? true);
+    const breakevenLockEnabled = Boolean(b.breakevenLockEnabled ?? snap.config.breakevenLockEnabled);
+    const breakevenTriggerPct = Number(b.breakevenTriggerPct ?? snap.config.breakevenTriggerPct);
+    const breakevenOffsetPct = Number(b.breakevenOffsetPct ?? snap.config.breakevenOffsetPct);
+    const maxHoldMinutes = Number(b.maxHoldMinutes ?? snap.config.maxHoldMinutes);
 
     const issues: Array<{ field: string; message: string }> = [];
     if (!/^[A-Z0-9]{2,12}USDT$/.test(symbol)) {
@@ -336,6 +340,10 @@ async function bootstrap() {
         feeRatePct,
         slippageBps,
         enableProtections,
+        breakevenLockEnabled,
+        breakevenTriggerPct,
+        breakevenOffsetPct,
+        maxHoldMinutes,
       });
       res.json(result);
     } catch (err) {
@@ -358,6 +366,10 @@ async function bootstrap() {
     const feeRatePct = Number(b.feeRatePct ?? snap.config.feeRatePct);
     const slippageBps = Number(b.slippageBps ?? 5);
     const enableProtections = Boolean(b.enableProtections ?? true);
+    const breakevenLockEnabled = Boolean(b.breakevenLockEnabled ?? snap.config.breakevenLockEnabled);
+    const breakevenTriggerPct = Number(b.breakevenTriggerPct ?? snap.config.breakevenTriggerPct);
+    const breakevenOffsetPct = Number(b.breakevenOffsetPct ?? snap.config.breakevenOffsetPct);
+    const maxHoldMinutes = Number(b.maxHoldMinutes ?? snap.config.maxHoldMinutes);
 
     const issues: Array<{ field: string; message: string }> = [];
     if (!/^[A-Z0-9]{2,12}USDT$/.test(symbol)) {
@@ -388,6 +400,10 @@ async function bootstrap() {
         feeRatePct,
         slippageBps,
         enableProtections,
+        breakevenLockEnabled,
+        breakevenTriggerPct,
+        breakevenOffsetPct,
+        maxHoldMinutes,
       });
       res.json(comparison);
     } catch (err) {
@@ -414,6 +430,47 @@ async function bootstrap() {
     }
     const reply = await engine.telegram.executeCommand(command, 'RPC_CONSOLE');
     res.json({ reply });
+  });
+
+  // --- Tahap 1: Pre-Flight Go-Live Probes & Config Drift Audit (Read-Only, Zero Order Transmission) ---
+  app.post('/api/v1/ops/preflight/signed-probe', async (_req, res) => {
+    try {
+      const report = await engine.runSignedCredentialProbe();
+      res.json(report);
+    } catch (err) {
+      sendApiError(res, 500, 'SIGNED_PROBE_FAILED', (err as Error).message || 'Gagal menjalankan signed probe.');
+    }
+  });
+
+  app.post('/api/v1/ops/preflight/order-dry-run', (req, res) => {
+    const b = req.body && typeof req.body === 'object' ? req.body : {};
+    const symbol = typeof b.symbol === 'string' && b.symbol.trim() ? b.symbol.trim().toUpperCase() : undefined;
+    if (symbol && !/^[A-Z0-9]{2,12}USDT$/.test(symbol)) {
+      sendApiError(res, 400, 'VALIDATION_ERROR', 'Simbol dry-run harus berupa pasangan USDT yang valid.');
+      return;
+    }
+    const quoteOrderUsdt = b.quoteOrderUsdt !== undefined ? Number(b.quoteOrderUsdt) : undefined;
+    const takeProfitPct = b.takeProfitPct !== undefined ? Number(b.takeProfitPct) : undefined;
+    const referencePrice = b.referencePrice !== undefined ? Number(b.referencePrice) : undefined;
+    if (quoteOrderUsdt !== undefined && (!Number.isFinite(quoteOrderUsdt) || quoteOrderUsdt <= 0)) {
+      sendApiError(res, 400, 'VALIDATION_ERROR', 'Alokasi notional dry-run harus > 0 USDT.');
+      return;
+    }
+    if (takeProfitPct !== undefined && (!Number.isFinite(takeProfitPct) || takeProfitPct <= 0 || takeProfitPct > 100)) {
+      sendApiError(res, 400, 'VALIDATION_ERROR', 'Target Take-Profit (%) dry-run harus antara 0.1 - 100%.');
+      return;
+    }
+    const report = engine.runOrderDryRun({ symbol, quoteOrderUsdt, takeProfitPct, referencePrice });
+    res.json(report);
+  });
+
+  app.get('/api/v1/ops/preflight/config-drift', (_req, res) => {
+    try {
+      const report = engine.runConfigDriftAudit();
+      res.json(report);
+    } catch (err) {
+      sendApiError(res, 500, 'CONFIG_DRIFT_FAILED', (err as Error).message || 'Gagal memeriksa drift konfigurasi.');
+    }
   });
 
   // --- Python Bare-Metal v3 Bundle Endpoints ---

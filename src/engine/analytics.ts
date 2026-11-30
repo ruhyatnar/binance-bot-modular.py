@@ -4,21 +4,23 @@ import type {
   SymbolPerformanceBreakdown,
   TradeAuditRecord,
 } from '../types/trading';
+import { aggregateTradeLegs } from './tradeStats';
 
 /**
  * Computes institutional-grade performance analytics from a chronological trade ledger.
+ * Uses canonical tradeStats.aggregateTradeLegs so partial Grid TP legs + final exit count as 1 logical trade.
  */
 export function computePerformanceAnalytics(
   trades: TradeAuditRecord[],
   initialBalanceUsdt = 10000
 ): PerformanceSummary {
   const ordered = [...trades].sort((a, b) => a.timestamp - b.timestamp);
-  const closed = ordered.filter(
-    (t) => t.side === 'SELL' && typeof t.pnlUsdt === 'number' && Number.isFinite(t.pnlUsdt)
-  );
+  const stats = aggregateTradeLegs(ordered);
+  const closed = stats.trades;
 
   let wins = 0;
   let losses = 0;
+  let breakeven = 0;
   let grossProfitUsdt = 0;
   let grossLossUsdt = 0;
   let netPnlUsdt = 0;
@@ -57,7 +59,7 @@ export function computePerformanceAnalytics(
   }
 
   for (const t of closed) {
-    const pnl = t.pnlUsdt ?? 0;
+    const pnl = t.netPnlUsdt;
     netPnlUsdt += pnl;
     equity += pnl;
     if (equity > peakEquity) peakEquity = equity;
@@ -67,27 +69,30 @@ export function computePerformanceAnalytics(
     if (ddUsdt > maxDrawdownUsdt) maxDrawdownUsdt = ddUsdt;
     if (ddPct > maxDrawdownPct) maxDrawdownPct = ddPct;
 
-    if (pnl >= 0) {
+    if (pnl > 1e-8) {
       wins++;
       grossProfitUsdt += pnl;
       currentLossStreak = 0;
       if (wins === 1 || pnl > bestTradeUsdt) bestTradeUsdt = pnl;
-    } else {
+    } else if (pnl < -1e-8) {
       losses++;
       grossLossUsdt += Math.abs(pnl);
       currentLossStreak++;
       if (currentLossStreak > maxConsecutiveLosses) maxConsecutiveLosses = currentLossStreak;
       if (losses === 1 || pnl < worstTradeUsdt) worstTradeUsdt = pnl;
+    } else {
+      breakeven++;
+      currentLossStreak = 0;
     }
 
     const symEntry = symbolMap.get(t.symbol) ?? { trades: 0, wins: 0, netPnlUsdt: 0, feesUsdt: 0 };
     symEntry.trades++;
-    if (pnl >= 0) symEntry.wins++;
+    if (pnl > 1e-8) symEntry.wins++;
     symEntry.netPnlUsdt += pnl;
     symbolMap.set(t.symbol, symEntry);
 
     equityCurve.push({
-      timestamp: t.timestamp,
+      timestamp: t.exitTimestamp,
       equity: Number(equity.toFixed(2)),
       pnl: Number(pnl.toFixed(4)),
     });
@@ -120,8 +125,10 @@ export function computePerformanceAnalytics(
   return {
     totalTrades: ordered.length,
     closedTrades,
+    rawExitLegs: stats.rawExitLegs,
     wins,
     losses,
+    breakeven,
     winRatePct: Number(winRatePct.toFixed(1)),
     grossProfitUsdt: Number(grossProfitUsdt.toFixed(4)),
     grossLossUsdt: Number(grossLossUsdt.toFixed(4)),

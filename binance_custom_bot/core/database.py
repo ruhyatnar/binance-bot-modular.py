@@ -51,6 +51,12 @@ class AuditDatabase:
             cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(trade_audit)").fetchall()}
             if "client_order_id" not in cols:
                 self.conn.execute("ALTER TABLE trade_audit ADD COLUMN client_order_id TEXT")
+            if "trade_group_id" not in cols:
+                self.conn.execute("ALTER TABLE trade_audit ADD COLUMN trade_group_id TEXT")
+            if "exit_reason" not in cols:
+                self.conn.execute("ALTER TABLE trade_audit ADD COLUMN exit_reason TEXT")
+            if "is_partial" not in cols:
+                self.conn.execute("ALTER TABLE trade_audit ADD COLUMN is_partial INTEGER DEFAULT 0")
             self.conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS open_positions (
@@ -75,6 +81,10 @@ class AuditDatabase:
                 self.conn.execute("ALTER TABLE open_positions ADD COLUMN executed_grid_steps_json TEXT DEFAULT '[]'")
             if "realized_partial_pnl_usdt" not in pos_cols:
                 self.conn.execute("ALTER TABLE open_positions ADD COLUMN realized_partial_pnl_usdt REAL DEFAULT 0")
+            if "trade_group_id" not in pos_cols:
+                self.conn.execute("ALTER TABLE open_positions ADD COLUMN trade_group_id TEXT")
+            if "breakeven_locked" not in pos_cols:
+                self.conn.execute("ALTER TABLE open_positions ADD COLUMN breakeven_locked INTEGER DEFAULT 0")
             self.conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS pair_locks (
@@ -109,14 +119,18 @@ class AuditDatabase:
         pnl_usdt: Optional[float] = None,
         transport: str = "WS_API",
         client_order_id: Optional[str] = None,
+        trade_group_id: Optional[str] = None,
+        exit_reason: Optional[str] = None,
+        is_partial: bool = False,
     ) -> None:
         safe_order_id = int(order_id) if order_id and int(order_id) > 0 else None
         with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT OR REPLACE INTO trade_audit
-                (order_id, client_order_id, symbol, side, price, quantity, fee_usdt, pnl_usdt, status, transport, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (order_id, client_order_id, symbol, side, price, quantity, fee_usdt, pnl_usdt,
+                 status, transport, timestamp, trade_group_id, exit_reason, is_partial)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     safe_order_id,
@@ -130,6 +144,9 @@ class AuditDatabase:
                     status,
                     transport,
                     time.time(),
+                    trade_group_id,
+                    exit_reason,
+                    1 if is_partial else 0,
                 ),
             )
 
@@ -145,6 +162,8 @@ class AuditDatabase:
         initial_quantity: Optional[float] = None,
         executed_grid_steps: Optional[List[int]] = None,
         realized_partial_pnl_usdt: float = 0.0,
+        trade_group_id: Optional[str] = None,
+        breakeven_locked: bool = False,
     ) -> None:
         init_qty = float(quantity) if initial_quantity is None or initial_quantity <= 0 else float(initial_quantity)
         with self._lock, self.conn:
@@ -152,8 +171,9 @@ class AuditDatabase:
                 """
                 INSERT INTO open_positions
                 (symbol, entry_price, quantity, initial_quantity, highest_price, trailing_stop_price,
-                 take_profit_price, take_profit_order_id, executed_grid_steps_json, realized_partial_pnl_usdt, opened_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 take_profit_price, take_profit_order_id, executed_grid_steps_json, realized_partial_pnl_usdt,
+                 trade_group_id, breakeven_locked, opened_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(symbol) DO UPDATE SET
                     entry_price = excluded.entry_price,
                     quantity = excluded.quantity,
@@ -163,7 +183,9 @@ class AuditDatabase:
                     take_profit_price = excluded.take_profit_price,
                     take_profit_order_id = excluded.take_profit_order_id,
                     executed_grid_steps_json = excluded.executed_grid_steps_json,
-                    realized_partial_pnl_usdt = excluded.realized_partial_pnl_usdt
+                    realized_partial_pnl_usdt = excluded.realized_partial_pnl_usdt,
+                    trade_group_id = COALESCE(excluded.trade_group_id, open_positions.trade_group_id),
+                    breakeven_locked = excluded.breakeven_locked
                 """,
                 (
                     symbol.upper(),
@@ -176,6 +198,8 @@ class AuditDatabase:
                     take_profit_order_id,
                     json.dumps(list(executed_grid_steps or [])),
                     float(realized_partial_pnl_usdt),
+                    trade_group_id,
+                    1 if breakeven_locked else 0,
                     time.time(),
                 ),
             )
@@ -197,6 +221,7 @@ class AuditDatabase:
                 d["executed_grid_steps"] = []
             d["initial_quantity"] = float(d.get("initial_quantity") or d["quantity"])
             d["realized_partial_pnl_usdt"] = float(d.get("realized_partial_pnl_usdt") or 0.0)
+            d["breakeven_locked"] = bool(d.get("breakeven_locked") or 0)
             out.append(d)
         return out
 

@@ -62,6 +62,15 @@ export class AuditDatabase {
     if (!cols.some((c) => c.name === 'client_order_id')) {
       this.db.exec('ALTER TABLE trade_audit ADD COLUMN client_order_id TEXT');
     }
+    if (!cols.some((c) => c.name === 'trade_group_id')) {
+      this.db.exec('ALTER TABLE trade_audit ADD COLUMN trade_group_id TEXT');
+    }
+    if (!cols.some((c) => c.name === 'exit_reason')) {
+      this.db.exec('ALTER TABLE trade_audit ADD COLUMN exit_reason TEXT');
+    }
+    if (!cols.some((c) => c.name === 'is_partial')) {
+      this.db.exec('ALTER TABLE trade_audit ADD COLUMN is_partial INTEGER NOT NULL DEFAULT 0');
+    }
 
     const posCols = this.db.prepare('PRAGMA table_info(active_positions)').all() as Array<{ name: string }>;
     if (!posCols.some((c) => c.name === 'initial_quantity')) {
@@ -73,12 +82,23 @@ export class AuditDatabase {
     if (!posCols.some((c) => c.name === 'realized_partial_pnl_usdt')) {
       this.db.exec('ALTER TABLE active_positions ADD COLUMN realized_partial_pnl_usdt REAL NOT NULL DEFAULT 0');
     }
+    if (!posCols.some((c) => c.name === 'breakeven_locked')) {
+      this.db.exec('ALTER TABLE active_positions ADD COLUMN breakeven_locked INTEGER NOT NULL DEFAULT 0');
+    }
   }
 
   public recordTrade(record: TradeAuditRecord): void {
     const stmt = this.db.prepare(`
-      INSERT INTO trade_audit (order_id, client_order_id, symbol, side, price, quantity, fee_usdt, pnl_usdt, status, transport, timestamp)
-      VALUES (@orderId, @clientOrderId, @symbol, @side, @price, @quantity, @feeUsdt, @pnlUsdt, @status, @transport, @timestamp)
+      INSERT INTO trade_audit (
+        order_id, client_order_id, symbol, side, price, quantity,
+        fee_usdt, pnl_usdt, status, transport, timestamp,
+        trade_group_id, exit_reason, is_partial
+      )
+      VALUES (
+        @orderId, @clientOrderId, @symbol, @side, @price, @quantity,
+        @feeUsdt, @pnlUsdt, @status, @transport, @timestamp,
+        @tradeGroupId, @exitReason, @isPartial
+      )
       ON CONFLICT(order_id) DO UPDATE SET
         client_order_id = COALESCE(excluded.client_order_id, trade_audit.client_order_id),
         price = excluded.price,
@@ -87,7 +107,10 @@ export class AuditDatabase {
         pnl_usdt = excluded.pnl_usdt,
         status = excluded.status,
         transport = excluded.transport,
-        timestamp = excluded.timestamp
+        timestamp = excluded.timestamp,
+        trade_group_id = COALESCE(excluded.trade_group_id, trade_audit.trade_group_id),
+        exit_reason = COALESCE(excluded.exit_reason, trade_audit.exit_reason),
+        is_partial = excluded.is_partial
     `);
     stmt.run({
       orderId: record.orderId,
@@ -101,6 +124,9 @@ export class AuditDatabase {
       status: record.status,
       transport: record.transport,
       timestamp: record.timestamp,
+      tradeGroupId: record.tradeGroupId ?? null,
+      exitReason: record.exitReason ?? null,
+      isPartial: record.isPartial ? 1 : 0,
     });
   }
 
@@ -108,25 +134,29 @@ export class AuditDatabase {
     const rows = this.db
       .prepare(`
         SELECT id, order_id as orderId, client_order_id as clientOrderId, symbol, side, price, quantity,
-               fee_usdt as feeUsdt, pnl_usdt as pnlUsdt, status, transport, timestamp
+               fee_usdt as feeUsdt, pnl_usdt as pnlUsdt, status, transport, timestamp,
+               trade_group_id as tradeGroupId, exit_reason as exitReason, is_partial as isPartialRaw
         FROM trade_audit
         ORDER BY timestamp DESC
         LIMIT ?
       `)
-      .all(limit) as TradeAuditRecord[];
-    return rows;
+      .all(limit) as Array<TradeAuditRecord & { isPartialRaw?: number }>;
+    return rows.map(({ isPartialRaw, ...rest }) => ({
+      ...rest,
+      isPartial: Boolean(isPartialRaw),
+    }));
   }
 
   public savePosition(pos: ActivePosition): void {
     const stmt = this.db.prepare(`
       INSERT INTO active_positions (
         id, symbol, entry_price, current_price, quantity, initial_quantity, quote_spent,
-        highest_price, trailing_stop_price, take_profit_price, take_profit_order_id,
+        highest_price, trailing_stop_price, breakeven_locked, take_profit_price, take_profit_order_id,
         executed_grid_steps_json, realized_partial_pnl_usdt,
         unrealized_pnl_usdt, unrealized_pnl_pct, opened_at
       ) VALUES (
         @id, @symbol, @entryPrice, @currentPrice, @quantity, @initialQuantity, @quoteSpent,
-        @highestPrice, @trailingStopPrice, @takeProfitPrice, @takeProfitOrderId,
+        @highestPrice, @trailingStopPrice, @breakevenLockedInt, @takeProfitPrice, @takeProfitOrderId,
         @executedGridStepsJson, @realizedPartialPnlUsdt,
         @unrealizedPnlUsdt, @unrealizedPnlPct, @openedAt
       )
@@ -137,6 +167,7 @@ export class AuditDatabase {
         quote_spent = excluded.quote_spent,
         highest_price = excluded.highest_price,
         trailing_stop_price = excluded.trailing_stop_price,
+        breakeven_locked = excluded.breakeven_locked,
         take_profit_price = excluded.take_profit_price,
         take_profit_order_id = excluded.take_profit_order_id,
         executed_grid_steps_json = excluded.executed_grid_steps_json,
@@ -147,6 +178,7 @@ export class AuditDatabase {
     stmt.run({
       ...pos,
       initialQuantity: pos.initialQuantity ?? pos.quantity,
+      breakevenLockedInt: pos.breakevenLocked ? 1 : 0,
       executedGridStepsJson: JSON.stringify(pos.executedGridSteps ?? []),
       realizedPartialPnlUsdt: pos.realizedPartialPnlUsdt ?? 0,
     });
@@ -162,7 +194,8 @@ export class AuditDatabase {
         SELECT id, symbol, entry_price as entryPrice, current_price as currentPrice,
                quantity, initial_quantity as initialQuantity, quote_spent as quoteSpent,
                highest_price as highestPrice,
-               trailing_stop_price as trailingStopPrice, take_profit_price as takeProfitPrice,
+               trailing_stop_price as trailingStopPrice, breakeven_locked as breakevenLockedRaw,
+               take_profit_price as takeProfitPrice,
                take_profit_order_id as takeProfitOrderId,
                executed_grid_steps_json as executedGridStepsJson,
                realized_partial_pnl_usdt as realizedPartialPnlUsdt,
@@ -172,7 +205,7 @@ export class AuditDatabase {
         FROM active_positions
         ORDER BY opened_at DESC
       `)
-      .all() as Array<ActivePosition & { executedGridStepsJson?: string }>;
+      .all() as Array<ActivePosition & { executedGridStepsJson?: string; breakevenLockedRaw?: number }>;
 
     return rows.map((row) => {
       let executedGridSteps: number[] = [];
@@ -182,10 +215,11 @@ export class AuditDatabase {
       } catch {
         executedGridSteps = [];
       }
-      const { executedGridStepsJson: _ignored, ...rest } = row;
+      const { executedGridStepsJson: _ignored, breakevenLockedRaw, ...rest } = row;
       return {
         ...rest,
         initialQuantity: rest.initialQuantity ?? rest.quantity,
+        breakevenLocked: Boolean(breakevenLockedRaw),
         executedGridSteps,
         realizedPartialPnlUsdt: rest.realizedPartialPnlUsdt ?? 0,
       };

@@ -2,6 +2,8 @@
 exchange:
   testnet: true
   default_quote: "USDT"
+  ws_api_auth_mode: "HMAC" # HMAC | ED25519 (optional WS-API v3 sidecar, keeps UNICORN intact)
+  ed25519_key_path: ""
   pairs:
     - "BTCUSDT"
     - "ETHUSDT"
@@ -21,6 +23,11 @@ strategy:
   quote_order_usdt: 100.0
   take_profit_pct: 4.5
   trailing_stop_pct: 1.5
+  breakeven_lock:
+    enabled: true
+    trigger_pct: 1.2
+    offset_pct: 0.25
+  max_hold_minutes: 0
   orphan_timeout_seconds: 90.0
   fee_rate_pct: 0.1
   trailing_buy:
@@ -48,6 +55,7 @@ risk_guardrails:
   max_rsi_entry: 78.0
   api_weight_limit_pct: 80
   post_confirm_cooldown_seconds: 5
+  max_portfolio_correlation: 0.85
 
 protections:
   cooldown_enabled: true

@@ -12,6 +12,7 @@ import uvicorn
 
 from core.analytics import compute_performance_analytics, trades_to_csv
 from core.backtester import run_backtest, run_backtest_comparison
+from core.balance_cache import BalanceCache
 from core.database import AuditDatabase
 from core.depth_manager import DepthCacheEngine
 from core.execution_strategies import (
@@ -23,6 +24,7 @@ from core.execution_strategies import (
 )
 from core.executor import OrderLifecycleManager
 from core.hardening import SymbolExecutionQueue, classify_exchange_error
+from core.instance_lock import InstanceLockError, ModeScopedInstanceLock, resolve_lock_scope
 from core.metrics import format_prometheus_metrics
 from core.ops_readiness import evaluate_production_readiness
 from core.order_identity import build_client_order_id
@@ -40,6 +42,11 @@ from strategy.indicators import (
     HistoricalIndicatorEngine,
     compute_adaptive_order_quote,
     evaluate_strategy_signal,
+)
+from strategy.market_screening import (
+    classify_market_regime,
+    compute_volume_z_score,
+    evaluate_portfolio_correlation,
 )
 from strategy.scanner import VolatilityDetector
 
@@ -119,6 +126,10 @@ async def main() -> None:
     api_key = creds["binance"]["api_key"]
     api_secret = creds["binance"]["api_secret"]
     testnet = bool(exch_cfg.get("testnet", True))
+    lock_scope = resolve_lock_scope(testnet=testnet)
+    instance_lock = ModeScopedInstanceLock(scope=lock_scope)
+    instance_lock.acquire()
+    logger.info("Mode-scoped single-instance lock acquired: scope=%s (%s)", lock_scope, instance_lock.lock_path)
     symbols = [s.upper() for s in exch_cfg.get("pairs", ["BTCUSDT", "ETHUSDT", "SOLUSDT"])]
     blacklist = {s.upper() for s in exch_cfg.get("pair_blacklist", [])}
 
@@ -150,11 +161,23 @@ async def main() -> None:
         else:
             error_stats["fatal_count"] += 1
         return classified
+    be_cfg = strat_cfg.get("breakeven_lock") if isinstance(strat_cfg.get("breakeven_lock"), dict) else {}
+    breakeven_lock_enabled = bool(be_cfg.get("enabled", True))
+    breakeven_trigger_pct = float(be_cfg.get("trigger_pct", 1.2))
+    breakeven_offset_pct = float(be_cfg.get("offset_pct", 0.25))
+    max_hold_minutes = float(strat_cfg.get("max_hold_minutes", 0.0))
+    max_portfolio_correlation = float(risk_cfg.get("max_portfolio_correlation", 0.85))
+    balance_cache = BalanceCache(ttl_seconds=60.0)
+
     depth = DepthCacheEngine(exchange="binance.com-testnet" if testnet else "binance.com")
     executor = OrderLifecycleManager(speed_engine, default_timeout=float(strat_cfg["orphan_timeout_seconds"]))
     trailing = DynamicTrailingEngine(
         trailing_pct=float(strat_cfg["trailing_stop_pct"]),
         fee_rate_pct=float(strat_cfg["fee_rate_pct"]),
+        breakeven_lock_enabled=breakeven_lock_enabled,
+        breakeven_trigger_pct=breakeven_trigger_pct,
+        breakeven_offset_pct=breakeven_offset_pct,
+        max_hold_minutes=max_hold_minutes,
     )
     protections = ProtectionManager(
         ProtectionsConfig(
@@ -203,6 +226,7 @@ async def main() -> None:
                 "initial_quantity": p.initial_quantity,
                 "highest_price": p.highest_price,
                 "stop_price": round(p.stop_price, 6),
+                "breakeven_locked": bool(p.breakeven_locked),
                 "take_profit_price": p.take_profit_price,
                 "executed_grid_steps": list(p.executed_grid_steps),
                 "realized_partial_pnl_usdt": round(p.realized_partial_pnl_usdt, 4),
@@ -214,6 +238,20 @@ async def main() -> None:
     balance_state = {"synced": False}
     try:
         balances = speed_engine.fallback_rest.get_account_balances()
+        rest_entries = []
+        for asset_key, raw_val in balances.items():
+            if isinstance(raw_val, dict):
+                rest_entries.append(
+                    {
+                        "asset": asset_key,
+                        "free": float(raw_val.get("free", 0.0)),
+                        "locked": float(raw_val.get("locked", 0.0)),
+                    }
+                )
+            else:
+                rest_entries.append({"asset": asset_key, "free": float(raw_val), "locked": 0.0})
+        if rest_entries:
+            balance_cache.update_from_rest(rest_entries)
         if "USDT" in balances:
             raw_usdt = balances["USDT"]
             usdt_free = float(raw_usdt["free"]) if isinstance(raw_usdt, dict) else float(raw_usdt)
@@ -237,6 +275,9 @@ async def main() -> None:
             initial_quantity=saved.get("initial_quantity"),
             executed_grid_steps=saved.get("executed_grid_steps"),
             realized_partial_pnl_usdt=float(saved.get("realized_partial_pnl_usdt", 0.0)),
+            trade_group_id=saved.get("trade_group_id"),
+            breakeven_locked=bool(saved.get("breakeven_locked", False)),
+            opened_at=saved.get("opened_at"),
         )
 
     restored_locks = [
@@ -326,6 +367,9 @@ async def main() -> None:
             fee_usdt=fee_usdt,
             pnl_usdt=pnl,
             client_order_id=cid,
+            trade_group_id=getattr(pos, "trade_group_id", None),
+            exit_reason=status_tag,
+            is_partial=False,
         )
         db.remove_position(sym)
         trailing.positions.pop(sym, None)
@@ -414,6 +458,9 @@ async def main() -> None:
                         fee_usdt=fee_usdt,
                         pnl_usdt=pnl,
                         client_order_id=cid,
+                        trade_group_id=getattr(pos, "trade_group_id", None),
+                        exit_reason="PANIC_EXIT",
+                        is_partial=False,
                     )
                     db.remove_position(sym)
                     trailing.positions.pop(sym, None)
@@ -476,6 +523,10 @@ async def main() -> None:
             slippage_bps=float(params.get("slippageBps", 5.0)),
             enable_protections=bool(params.get("enableProtections", True)),
             protections_config=protections.config,
+            breakeven_lock_enabled=bool(params.get("breakevenLockEnabled", breakeven_lock_enabled)),
+            breakeven_trigger_pct=float(params.get("breakevenTriggerPct", breakeven_trigger_pct)),
+            breakeven_offset_pct=float(params.get("breakevenOffsetPct", breakeven_offset_pct)),
+            max_hold_minutes=float(params.get("maxHoldMinutes", max_hold_minutes)),
         )
 
     def run_backtest_compare_cb(params: dict) -> dict:
@@ -497,6 +548,10 @@ async def main() -> None:
             slippage_bps=float(params.get("slippageBps", 5.0)),
             enable_protections=bool(params.get("enableProtections", True)),
             protections_config=protections.config,
+            breakeven_lock_enabled=bool(params.get("breakevenLockEnabled", breakeven_lock_enabled)),
+            breakeven_trigger_pct=float(params.get("breakevenTriggerPct", breakeven_trigger_pct)),
+            breakeven_offset_pct=float(params.get("breakevenOffsetPct", breakeven_offset_pct)),
+            max_hold_minutes=float(params.get("maxHoldMinutes", max_hold_minutes)),
         )
 
     def set_preset_cb(preset: str, sizing: str | None) -> dict:
@@ -528,6 +583,7 @@ async def main() -> None:
             "active_cooldowns": [
                 {"symbol": sym, "remaining_sec": rem} for sym, rem in symbol_queue.active_cooldowns()
             ],
+            "balance_cache": balance_cache.get_snapshot(),
             "error_stats": dict(error_stats),
         }
         system_state.hardening = snap
@@ -564,12 +620,16 @@ async def main() -> None:
         ev = msg.get("e")
         if ev == "outboundAccountPosition":
             for bal in msg.get("B", []):
-                if isinstance(bal, dict) and bal.get("a") == "USDT":
+                if isinstance(bal, dict) and bal.get("a"):
                     try:
-                        free_val = float(bal.get("f", system_state.balance_usdt))
+                        asset_sym = str(bal.get("a")).strip().upper()
+                        free_val = float(bal.get("f", 0.0))
+                        locked_val = float(bal.get("l", 0.0))
                         if math.isfinite(free_val) and free_val >= 0:
-                            system_state.balance_usdt = free_val
-                            balance_state["synced"] = True
+                            balance_cache.update_from_user_stream(asset_sym, free_val, locked_val)
+                            if asset_sym == "USDT":
+                                system_state.balance_usdt = free_val
+                                balance_state["synced"] = True
                     except (TypeError, ValueError):
                         pass
             return
@@ -936,7 +996,8 @@ async def main() -> None:
                                     step_fee = round(avg_p * exec_qty * fee_rate, 6)
                                     system_state.daily_pnl += step_pnl
                                     system_state.daily_drawdown_pct = compute_drawdown_pct()
-                                    status_tag = f"GRID_TP_STEP_{step_idx}"
+                                    is_final_grid = bool(grid_eval["is_final_exit"] or (pos.quantity - exec_qty) <= 1e-9)
+                                    status_tag = "GRID_TP_FINAL" if is_final_grid else f"GRID_TP_STEP_{step_idx}"
                                     db.record_order(
                                         oid,
                                         sym,
@@ -947,13 +1008,16 @@ async def main() -> None:
                                         fee_usdt=step_fee,
                                         pnl_usdt=step_pnl,
                                         client_order_id=sell_cid,
+                                        trade_group_id=getattr(pos, "trade_group_id", None),
+                                        exit_reason=status_tag,
+                                        is_partial=not is_final_grid,
                                     )
                                     pos.executed_grid_steps.append(step_idx)
                                     pos.realized_partial_pnl_usdt += step_pnl
                                     pos.quantity = max(0.0, pos.quantity - exec_qty)
                                     symbol_queue.mark_order_confirmed(sym, post_confirm_cooldown_sec)
 
-                                    if grid_eval["is_final_exit"] or pos.quantity <= 1e-9:
+                                    if is_final_grid:
                                         db.remove_position(sym)
                                         trailing.positions.pop(sym, None)
                                         protections.on_trade_closed(
@@ -982,19 +1046,25 @@ async def main() -> None:
                                             initial_quantity=pos.initial_quantity,
                                             executed_grid_steps=pos.executed_grid_steps,
                                             realized_partial_pnl_usdt=pos.realized_partial_pnl_usdt,
+                                            trade_group_id=pos.trade_group_id,
                                         )
                                         system_state.log(
                                             f"[GRID_TP] {sym} Step #{step_idx} parsial ({exec_qty}) @ {avg_p:.4f} | Sisa {pos.quantity:.6f}"
                                         )
 
-                            # Monitor trailing stop & take profit
+                            # Monitor trailing stop, Breakeven Lock, Time-Stop & take profit via canonical TradePolicy
                             prev_highest = trailing.positions[sym].highest_price if sym in trailing.positions else None
+                            prev_be = trailing.positions[sym].breakeven_locked if sym in trailing.positions else False
                             exit_trigger = trailing.update_price(
                                 sym, best_bid, check_single_tp=not eff_cfg["grid_take_profit_enabled"]
                             )
                             if not exit_trigger and sym in trailing.positions and prev_highest is not None:
                                 cur_pos = trailing.positions[sym]
-                                if cur_pos.highest_price > prev_highest:
+                                if cur_pos.highest_price > prev_highest or cur_pos.breakeven_locked != prev_be:
+                                    if not prev_be and cur_pos.breakeven_locked:
+                                        system_state.log(
+                                            f"[TRADE_POLICY] Breakeven Lock aktif untuk {sym} @ {cur_pos.stop_price:.4f}."
+                                        )
                                     db.upsert_position(
                                         sym,
                                         cur_pos.entry_price,
@@ -1006,6 +1076,8 @@ async def main() -> None:
                                         initial_quantity=cur_pos.initial_quantity,
                                         executed_grid_steps=cur_pos.executed_grid_steps,
                                         realized_partial_pnl_usdt=cur_pos.realized_partial_pnl_usdt,
+                                        trade_group_id=cur_pos.trade_group_id,
+                                        breakeven_locked=cur_pos.breakeven_locked,
                                     )
 
                             if exit_trigger and sym in trailing.positions:
@@ -1018,7 +1090,8 @@ async def main() -> None:
                                     )
                                     continue
                                 sell_cid = build_client_order_id(
-                                    "sl_" if exit_trigger == "TRAILING_STOP" else "tp_", sym
+                                    "sl_" if exit_trigger in ("TRAILING_STOP", "BREAKEVEN_STOP", "TIME_STOP") else "tp_",
+                                    sym,
                                 )
                                 sell_res = speed_engine.place_fast_market_sell(
                                     sym, pos.quantity, new_client_order_id=sell_cid
@@ -1029,6 +1102,7 @@ async def main() -> None:
                                     continue
                                 pnl = trailing.compute_net_pnl(pos, avg_p, sell_quantity=qty)
                                 sell_fee = round(avg_p * qty * fee_rate, 6)
+                                balance_cache.apply_optimistic_delta("USDT", avg_p * qty - sell_fee)
                                 system_state.daily_pnl += pnl
                                 system_state.daily_drawdown_pct = compute_drawdown_pct()
                                 db.record_order(
@@ -1041,6 +1115,9 @@ async def main() -> None:
                                     fee_usdt=sell_fee,
                                     pnl_usdt=pnl,
                                     client_order_id=sell_cid,
+                                    trade_group_id=getattr(pos, "trade_group_id", None),
+                                    exit_reason=exit_trigger,
+                                    is_partial=False,
                                 )
                                 db.remove_position(sym)
                                 trailing.positions.pop(sym, None)
@@ -1048,7 +1125,10 @@ async def main() -> None:
                                 protections.on_trade_closed(
                                     sym,
                                     total_trade_pnl,
-                                    is_stop_loss=(exit_trigger == "TRAILING_STOP" and total_trade_pnl < 0),
+                                    is_stop_loss=(
+                                        exit_trigger in ("TRAILING_STOP", "BREAKEVEN_STOP", "TIME_STOP")
+                                        and total_trade_pnl < 0
+                                    ),
                                     daily_drawdown_pct=system_state.daily_drawdown_pct,
                                 )
                                 symbol_queue.mark_order_confirmed(sym, post_confirm_cooldown_sec)
@@ -1116,6 +1196,28 @@ async def main() -> None:
                                     system_state.log(f"[RISK] Skip {sym}: RSI overbought ({ind['rsi14']})")
                                     continue
 
+                                # Portfolio Correlation Guard + Market Regime & Volume Z-Score telemetry
+                                cached_candles = indicators.get_cached_candles(sym)
+                                _regime = classify_market_regime(ind, mid)
+                                _vol_z = compute_volume_z_score([float(c.get("volume", 0.0)) for c in cached_candles])
+                                if trailing.positions:
+                                    closes_map = {
+                                        s_key: [float(c.get("close", 0.0)) for c in indicators.get_cached_candles(s_key)]
+                                        for s_key in list(trailing.positions.keys()) + [sym]
+                                    }
+                                    corr = evaluate_portfolio_correlation(
+                                        candidate_symbol=sym,
+                                        open_position_symbols=list(trailing.positions.keys()),
+                                        closes_by_symbol=closes_map,
+                                        max_allowed_correlation=max_portfolio_correlation,
+                                    )
+                                    if corr["blocked"]:
+                                        system_state.log(
+                                            f"[CORR_GUARD] Skip {sym} ({_regime}, VolZ={_vol_z['z_score']:+.2f}): "
+                                            f"korelasi vs {corr['correlated_with']} r={corr['max_correlation']:.2f} >= {max_portfolio_correlation:.2f}"
+                                        )
+                                        continue
+
                                 if eff_cfg["trailing_buy_enabled"]:
                                     watch = trailing_buy_tracker.arm(
                                         symbol=sym,
@@ -1177,6 +1279,7 @@ async def main() -> None:
                                 if exec_qty <= 0:
                                     continue
 
+                                trade_group_id = f"{sym}:{buy_oid or int(time.time() * 1000)}"
                                 buy_fee = round(avg_fill * exec_qty * fee_rate, 6)
                                 db.record_order(
                                     buy_oid,
@@ -1187,6 +1290,8 @@ async def main() -> None:
                                     "FILLED",
                                     fee_usdt=buy_fee,
                                     client_order_id=buy_cid,
+                                    trade_group_id=trade_group_id,
+                                    is_partial=False,
                                 )
                                 tp_price = avg_fill * (1.0 + eff_cfg["take_profit_pct"] / 100.0)
 
@@ -1201,6 +1306,7 @@ async def main() -> None:
                                     initial_quantity=exec_qty,
                                     executed_grid_steps=[],
                                     realized_partial_pnl_usdt=0.0,
+                                    trade_group_id=trade_group_id,
                                 )
                                 db.upsert_position(
                                     sym,
@@ -1213,6 +1319,7 @@ async def main() -> None:
                                     initial_quantity=exec_qty,
                                     executed_grid_steps=[],
                                     realized_partial_pnl_usdt=0.0,
+                                    trade_group_id=trade_group_id,
                                 )
 
                                 if not eff_cfg["grid_take_profit_enabled"]:
@@ -1238,6 +1345,7 @@ async def main() -> None:
                                                 initial_quantity=exec_qty,
                                                 executed_grid_steps=[],
                                                 realized_partial_pnl_usdt=0.0,
+                                                trade_group_id=trade_group_id,
                                             )
                                     except Exception as tp_err:
                                         logger.warning(
@@ -1308,7 +1416,13 @@ async def main() -> None:
             speed_engine.stop()
         with contextlib.suppress(Exception):
             db.close()
+        with contextlib.suppress(Exception):
+            instance_lock.release()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except InstanceLockError as lock_err:
+        logger.error("Startup dibatalkan oleh single-instance lock: %s", lock_err)
+        raise SystemExit(2)

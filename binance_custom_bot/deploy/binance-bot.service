@@ -2,6 +2,9 @@
 Description=Binance Modular Full-Stack Trading Bot Service (Bare-Metal v3)
 After=network-online.target chrony.service
 Wants=network-online.target chrony.service
+# Crash-loop breaker: stop retrying if boot fails 5 times within 5 minutes
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -10,8 +13,8 @@ Group=binancebot
 WorkingDirectory=/opt/binance_bot
 ExecStart=/opt/binance_bot/venv/bin/python main.py
 
-# Resilient auto-restart
-Restart=always
+# Resilient auto-restart (bounded by StartLimitBurst above)
+Restart=on-failure
 RestartSec=5
 
 # High file-descriptor ceiling for WebSocket streams

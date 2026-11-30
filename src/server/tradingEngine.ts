@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import WebSocket from 'ws';
 import type {
   ActivePosition,
@@ -8,16 +10,20 @@ import type {
   BackupFileInfo,
   BotConfig,
   CandlePoint,
+  ConfigDriftReport,
   ExchangeHardeningSnapshot,
   ExecutionMode,
   HealthReadinessResponse,
   LogEntry,
   MarketFeedSource,
+  OrderDryRunReport,
   PairLock,
   PerformanceSummary,
   ProductionReadinessReport,
   ProtectionsSnapshot,
   ReconciliationReport,
+  SignedProbeReport,
+  SignedProbeStep,
   SymbolConfigOverride,
   SymbolTicker,
   SystemSnapshot,
@@ -50,6 +56,16 @@ import {
 } from '../engine/hardening';
 import { formatPrometheusMetrics } from '../engine/metrics';
 import { evaluateProductionReadiness } from '../engine/opsReadiness';
+import {
+  buildConfigDriftReport,
+  buildSignedProbeReport,
+  compareConfigKeyMaps,
+  evaluateClockOffset,
+  parseEnvText,
+  parseSimpleYamlKeys,
+  runHmacSelfTest,
+  runOrderDryRunProbe,
+} from '../engine/preflight';
 import { DEFAULT_PROTECTIONS_CONFIG, ProtectionManager } from '../engine/protections';
 import {
   TerminalOrderTracker,
@@ -58,6 +74,13 @@ import {
   nextBackoffMs,
 } from '../engine/orderIdentity';
 import { normalizeSymbolList, validateBotConfig } from '../engine/validation';
+import { BalanceCache, parseMiniTickerArray } from '../engine/balanceCache';
+import { evaluatePositionExitPolicy } from '../engine/tradePolicy';
+import {
+  classifyMarketRegime,
+  computeVolumeZScore,
+  evaluatePortfolioCorrelation,
+} from '../engine/marketScreening';
 import { AuditDatabase } from './database';
 import { BinanceHybridClient, type UserDataStreamEvent } from './binanceClient';
 import { TelegramRpcService } from './telegramRpc';
@@ -84,6 +107,11 @@ const DEFAULT_CONFIG: BotConfig = {
   quoteOrderUsdt: 150,
   takeProfitPct: 4.5,
   trailingStopPct: 1.5,
+  breakevenLockEnabled: true,
+  breakevenTriggerPct: 1.2,
+  breakevenOffsetPct: 0.25,
+  maxHoldMinutes: 0,
+  maxPortfolioCorrelation: 0.85,
   orphanTimeoutSec: 90,
   maxConcurrentPositions: 3,
   maxDailyLossUsdt: 150,
@@ -141,6 +169,7 @@ export class TradingEngine {
     lastErrorAt: null,
   };
   private protections: ProtectionManager;
+  private readonly balanceCache = new BalanceCache(60_000);
   private peakEquityUsdt = 10000.0;
   private lastReconciliation: ReconciliationReport | null = null;
   private logs: LogEntry[] = [];
@@ -240,16 +269,20 @@ export class TradingEngine {
 
     this.seedInitialMarketState();
     this.restorePositionsFromDb();
+    if (this.config.executionMode === 'PAPER') {
+      this.balanceCache.seedPaper(this.balanceUsdt);
+    }
     this.log(
       'INFO',
       'Bootstrap',
-      `Engine aktif pada mode ${this.config.executionMode} dengan ${this.config.symbols.length} pair USDT & Protection Guards.`
+      `Engine aktif pada mode ${this.config.executionMode} dengan ${this.config.symbols.length} pair USDT, TradePolicy (BE Lock ${this.config.breakevenLockEnabled ? 'ON' : 'OFF'}), & Protection Guards.`
     );
   }
 
   public start(): void {
     void this.refreshExchangeFilters(true);
     void this.fetchBinanceHistoricalKlines();
+    void this.syncRestMiniTickersFallback();
     void this.reconcileExchangeState('StartupSync');
     this.connectBinancePublicStream();
     if (this.binance.hasCredentials() && this.config.executionMode !== 'PAPER') {
@@ -343,6 +376,25 @@ export class TradingEngine {
       })
     );
     this.broadcast();
+  }
+
+  private async syncRestMiniTickersFallback(): Promise<void> {
+    try {
+      const symsJson = encodeURIComponent(JSON.stringify(this.config.symbols));
+      const url = `https://api.binance.com/api/v3/ticker/24hr?symbols=${symsJson}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      this.binance.recordPublicResponseWeight(res);
+      if (!res.ok) return;
+      const payload = await res.json();
+      const items = parseMiniTickerArray(payload);
+      for (const item of items) {
+        if (item.quoteVolume > 0) this.volume24h.set(item.symbol, Math.round(item.quoteVolume));
+        this.change24h.set(item.symbol, item.change24hPct);
+      }
+      if (items.length > 0) this.broadcast();
+    } catch {
+      // Non-fatal fallback; live WS or local seed keeps market state intact
+    }
   }
 
   private reanchorSymbolHistory(symbol: string, livePrice: number): void {
@@ -853,6 +905,7 @@ export class TradingEngine {
   }
 
   private async evaluateOpenPositions(): Promise<void> {
+    const nowMs = Date.now();
     for (const [sym, pos] of Array.from(this.activePositions.entries())) {
       const book = this.books.get(sym);
       if (!book) continue;
@@ -862,6 +915,7 @@ export class TradingEngine {
 
       const effCfg = resolveEffectiveSymbolConfig(this.config, sym);
       const filter = this.binance.getSymbolFilter(sym);
+      const useGridTp = effCfg.gridTakeProfitEnabled && effCfg.gridSellSteps.length > 0;
 
       const trail = evaluateTrailingStop({
         entryPrice: pos.entryPrice,
@@ -872,14 +926,49 @@ export class TradingEngine {
         feeRatePct: effCfg.feeRatePct,
       });
 
+      const wasBeLocked = Boolean(pos.breakevenLocked);
+      const policyEval = evaluatePositionExitPolicy({
+        side: 'LONG',
+        entryPrice: pos.entryPrice,
+        entryTimeMs: pos.openedAt,
+        barTimeMs: nowMs,
+        barOpen: currentPrice,
+        barHigh: currentPrice,
+        barLow: currentPrice,
+        barClose: currentPrice,
+        highestPrice: pos.highestPrice,
+        breakevenLocked: wasBeLocked,
+        takeProfitPrice: pos.takeProfitPrice,
+        policy: {
+          takeProfitPct: effCfg.takeProfitPct,
+          trailingStopPct: effCfg.trailingStopPct,
+          breakevenLockEnabled: this.config.breakevenLockEnabled,
+          breakevenTriggerPct: this.config.breakevenTriggerPct,
+          breakevenOffsetPct: this.config.breakevenOffsetPct,
+          maxHoldMinutes: this.config.maxHoldMinutes,
+        },
+        isEntryBar: false,
+        checkSingleTp: !useGridTp,
+      });
+
+      const decimals = sym === 'XRPUSDT' ? 4 : 2;
       pos.currentPrice = currentPrice;
-      pos.highestPrice = trail.newHighestPrice;
-      pos.trailingStopPrice = Number(trail.trailingStopPrice.toFixed(sym === 'XRPUSDT' ? 4 : 2));
+      pos.highestPrice = policyEval.newHighestPrice;
+      pos.breakevenLocked = policyEval.breakevenLocked;
+      pos.trailingStopPrice = Number(policyEval.effectiveStopPrice.toFixed(decimals));
       pos.unrealizedPnlUsdt = Number(trail.netPnlUsdt.toFixed(2));
       pos.unrealizedPnlPct = Number(trail.netPnlPct.toFixed(2));
       this.db.savePosition(pos);
 
-      if (effCfg.gridTakeProfitEnabled && effCfg.gridSellSteps.length > 0) {
+      if (!wasBeLocked && pos.breakevenLocked) {
+        this.log(
+          'INFO',
+          'TradePolicy',
+          `Breakeven Lock aktif untuk ${sym} @ ${pos.trailingStopPrice} (entry ${pos.entryPrice}, +${this.config.breakevenOffsetPct}%).`
+        );
+      }
+
+      if (useGridTp) {
         const gridEval = evaluateGridTakeProfit({
           entryPrice: pos.entryPrice,
           currentPrice,
@@ -898,13 +987,18 @@ export class TradingEngine {
           }
           continue;
         }
-      } else if (currentPrice >= pos.takeProfitPrice) {
-        await this.closePosition(sym, currentPrice, 'TAKE_PROFIT_FILLED');
-        continue;
       }
 
-      if (trail.shouldExit) {
-        await this.closePosition(sym, currentPrice, 'TRAILING_STOP_TRIGGERED');
+      if (policyEval.shouldExit && policyEval.exitReason) {
+        if (policyEval.exitReason === 'TAKE_PROFIT') {
+          await this.closePosition(sym, currentPrice, 'TAKE_PROFIT_FILLED');
+        } else if (policyEval.exitReason === 'BREAKEVEN_STOP') {
+          await this.closePosition(sym, currentPrice, 'BREAKEVEN_STOP_TRIGGERED');
+        } else if (policyEval.exitReason === 'TIME_STOP') {
+          await this.closePosition(sym, currentPrice, 'TIME_STOP_TRIGGERED');
+        } else {
+          await this.closePosition(sym, currentPrice, 'TRAILING_STOP_TRIGGERED');
+        }
       }
     }
   }
@@ -964,6 +1058,7 @@ export class TradingEngine {
         const partialPnl = Number((sellFill.quoteTotal - costBasis - sellFee - entryFeeShare).toFixed(2));
 
         this.balanceUsdt = Number((this.balanceUsdt + sellFill.quoteTotal - sellFee).toFixed(2));
+        this.balanceCache.applyOptimisticDelta('USDT', sellFill.quoteTotal - sellFee);
         this.dailyPnlUsdt = Number((this.dailyPnlUsdt + partialPnl).toFixed(2));
         this.totalFeesUsdt = Number((this.totalFeesUsdt + sellFee).toFixed(4));
 
@@ -985,6 +1080,9 @@ export class TradingEngine {
           status: `GRID_TP_STEP_${stepIndex}`,
           transport: sellFill.transport,
           timestamp: Date.now(),
+          tradeGroupId: pos.id,
+          exitReason: `GRID_TP_STEP_${stepIndex}`,
+          isPartial: true,
         });
 
         this.symbolQueue.markOrderConfirmed(sym, this.config.postConfirmCooldownSec);
@@ -1059,6 +1157,25 @@ export class TradingEngine {
       return { ok: false, message: risk.reason ?? 'Ditolak oleh Risk Guardrails' };
     }
 
+    // Portfolio Correlation Guard (Pearson r vs held positions) for automated screener entries
+    if (triggerSource === 'AUTO_SCREENER' && this.activePositions.size > 0) {
+      const candlesBySymbol: Record<string, CandlePoint[]> = {};
+      for (const [k, v] of this.candles.entries()) {
+        candlesBySymbol[k] = v;
+      }
+      const corr = evaluatePortfolioCorrelation({
+        candidateSymbol: sym,
+        openPositionSymbols: Array.from(this.activePositions.keys()),
+        candlesBySymbol,
+        maxAllowedCorrelation: this.config.maxPortfolioCorrelation,
+      });
+      if (corr.blocked && corr.correlatedWith) {
+        const msg = `Korelasi portofolio tinggi (${sym} vs ${corr.correlatedWith}: r=${corr.maxCorrelation.toFixed(2)} >= ${this.config.maxPortfolioCorrelation.toFixed(2)}). Entry otomatis ditahan.`;
+        this.log('WARN', 'CorrelationGuard', msg);
+        return { ok: false, message: msg };
+      }
+    }
+
     const sizing = computeAdaptiveOrderQuote({
       mode: effCfg.positionSizingMode,
       fixedQuoteUsdt: effCfg.quoteOrderUsdt,
@@ -1097,7 +1214,10 @@ export class TradingEngine {
 
       const buyFee = Number((buyFill.quoteTotal * (this.config.feeRatePct / 100)).toFixed(4));
       this.balanceUsdt = Number((this.balanceUsdt - buyFill.quoteTotal - buyFee).toFixed(2));
+      this.balanceCache.applyOptimisticDelta('USDT', -(buyFill.quoteTotal + buyFee));
       this.totalFeesUsdt = Number((this.totalFeesUsdt + buyFee).toFixed(4));
+
+      const positionId = crypto.randomUUID();
 
       this.db.recordTrade({
         orderId: buyFill.orderId,
@@ -1111,6 +1231,8 @@ export class TradingEngine {
         status: 'FILLED',
         transport: buyFill.transport,
         timestamp: Date.now(),
+        tradeGroupId: positionId,
+        isPartial: false,
       });
 
       let takeProfitPrice = Number(
@@ -1170,6 +1292,8 @@ export class TradingEngine {
           status: 'OPEN',
           transport: tracked.transport,
           timestamp: Date.now(),
+          tradeGroupId: positionId,
+          isPartial: false,
         });
       }
 
@@ -1177,7 +1301,7 @@ export class TradingEngine {
         (buyFill.avgPrice * (1 - effCfg.trailingStopPct / 100)).toFixed(sym === 'XRPUSDT' ? 4 : 2)
       );
       const pos: ActivePosition = {
-        id: crypto.randomUUID(),
+        id: positionId,
         symbol: sym,
         entryPrice: buyFill.avgPrice,
         currentPrice: buyFill.avgPrice,
@@ -1186,6 +1310,7 @@ export class TradingEngine {
         quoteSpent: buyFill.quoteTotal,
         highestPrice: buyFill.avgPrice,
         trailingStopPrice,
+        breakevenLocked: false,
         takeProfitPrice,
         takeProfitOrderId,
         executedGridSteps: [],
@@ -1216,7 +1341,14 @@ export class TradingEngine {
   private async closePosition(
     symbol: string,
     exitPrice: number,
-    reason: 'TAKE_PROFIT_FILLED' | 'GRID_TP_FINAL' | 'TRAILING_STOP_TRIGGERED' | 'FORCE_SELL' | 'PANIC_EXIT'
+    reason:
+      | 'TAKE_PROFIT_FILLED'
+      | 'GRID_TP_FINAL'
+      | 'TRAILING_STOP_TRIGGERED'
+      | 'BREAKEVEN_STOP_TRIGGERED'
+      | 'TIME_STOP_TRIGGERED'
+      | 'FORCE_SELL'
+      | 'PANIC_EXIT'
   ): Promise<string> {
     const sym = symbol.toUpperCase();
     return this.symbolQueue.runExclusive(sym, () =>
@@ -1227,7 +1359,14 @@ export class TradingEngine {
   private async closePositionUnlocked(
     sym: string,
     exitPrice: number,
-    reason: 'TAKE_PROFIT_FILLED' | 'GRID_TP_FINAL' | 'TRAILING_STOP_TRIGGERED' | 'FORCE_SELL' | 'PANIC_EXIT'
+    reason:
+      | 'TAKE_PROFIT_FILLED'
+      | 'GRID_TP_FINAL'
+      | 'TRAILING_STOP_TRIGGERED'
+      | 'BREAKEVEN_STOP_TRIGGERED'
+      | 'TIME_STOP_TRIGGERED'
+      | 'FORCE_SELL'
+      | 'PANIC_EXIT'
   ): Promise<string> {
     const pos = this.activePositions.get(sym);
     if (!pos) return `Tidak ada posisi aktif pada ${sym}.`;
@@ -1278,6 +1417,7 @@ export class TradingEngine {
     const netPnl = Number((sellFill.quoteTotal - pos.quoteSpent - sellFee - entryFee).toFixed(2));
 
     this.balanceUsdt = Number((this.balanceUsdt + sellFill.quoteTotal - sellFee).toFixed(2));
+    this.balanceCache.applyOptimisticDelta('USDT', sellFill.quoteTotal - sellFee);
     this.dailyPnlUsdt = Number((this.dailyPnlUsdt + netPnl).toFixed(2));
     this.totalFeesUsdt = Number((this.totalFeesUsdt + sellFee).toFixed(4));
 
@@ -1295,7 +1435,10 @@ export class TradingEngine {
     const newLocks = this.protections.recordClosedTrade({
       symbol: sym,
       pnlUsdt: netPnl,
-      isStopLoss: reason === 'TRAILING_STOP_TRIGGERED',
+      isStopLoss:
+        reason === 'TRAILING_STOP_TRIGGERED' ||
+        (reason === 'BREAKEVEN_STOP_TRIGGERED' && netPnl < 0) ||
+        (reason === 'TIME_STOP_TRIGGERED' && netPnl < 0),
       dailyDrawdownPct: ddPct,
     });
     if (newLocks.length > 0) {
@@ -1317,6 +1460,9 @@ export class TradingEngine {
       status: reason,
       transport: sellFill.transport,
       timestamp: Date.now(),
+      tradeGroupId: pos.id,
+      exitReason: reason,
+      isPartial: false,
     });
 
     this.symbolQueue.markOrderConfirmed(sym, this.config.postConfirmCooldownSec);
@@ -1711,9 +1857,12 @@ export class TradingEngine {
   }
 
   private async handleUserDataEvent(ev: UserDataStreamEvent): Promise<void> {
-    if (ev.eventType === 'outboundAccountPosition' && ev.asset === 'USDT' && Number.isFinite(ev.free)) {
-      this.balanceUsdt = Number(ev.free.toFixed(2));
-      this.broadcast();
+    if (ev.eventType === 'outboundAccountPosition' && Number.isFinite(ev.free)) {
+      this.balanceCache.updateFromUserStream(ev.asset, ev.free, 0, ev.eventTime || Date.now());
+      if (ev.asset === 'USDT') {
+        this.balanceUsdt = Number(ev.free.toFixed(2));
+        this.broadcast();
+      }
       return;
     }
 
@@ -1753,6 +1902,9 @@ export class TradingEngine {
           status: 'TAKE_PROFIT_FILLED_WS',
           transport: 'WS_FAST_PATH',
           timestamp: ev.eventTime,
+          tradeGroupId: pos.id,
+          exitReason: 'TAKE_PROFIT_FILLED_WS',
+          isPartial: false,
         });
         this.log(
           'EXEC',
@@ -2047,11 +2199,18 @@ export class TradingEngine {
     const { inFlightNotionalUsdt } = this.getInFlightMetrics();
     const universeSymbols = this.getActiveUniverseSymbols();
 
+    const candlesBySymbol: Record<string, CandlePoint[]> = {};
+    for (const sym of universeSymbols) {
+      candlesBySymbol[sym] = this.candles.get(sym) ?? [];
+    }
+    const openPositionSymbols = Array.from(this.activePositions.keys());
+
     const tickers: SymbolTicker[] = universeSymbols.map((sym) => {
       const book = this.books.get(sym);
       const snap = book?.getSnapshot(1);
-      const series = this.candles.get(sym) ?? [];
+      const series = candlesBySymbol[sym] ?? [];
       const ind = computeIndicators(series);
+      const price = snap?.midPrice ?? series[series.length - 1]?.close ?? 0;
       const gain5m = this.change5m.get(sym) ?? 0;
       const activeLock = this.protections.findActiveLock(sym, now);
       const blacklisted = this.config.pairBlacklist.includes(sym);
@@ -2064,28 +2223,37 @@ export class TradingEngine {
         gainThresholdPct: this.config.gainThresholdPct,
         maxRsiEntry: this.config.maxRsiEntry,
       });
+      const regime = classifyMarketRegime(ind, price);
+      const volZ = computeVolumeZScore(series);
+      const corr = evaluatePortfolioCorrelation({
+        candidateSymbol: sym,
+        openPositionSymbols,
+        candlesBySymbol,
+        maxAllowedCorrelation: this.config.maxPortfolioCorrelation,
+      });
       return {
         symbol: sym,
-        price: snap?.midPrice ?? series[series.length - 1]?.close ?? 0,
+        price,
         change5mPct: gain5m,
         change24hPct: this.change24h.get(sym) ?? 0,
         volume24hUsdt: this.volume24h.get(sym) ?? 0,
         spreadBps: Number((snap?.spreadBps ?? 0).toFixed(2)),
         indicators: ind,
         cooldownUntil: this.detector.getCooldownUntil(sym),
-        signalTriggered: !blacklisted && !activeLock && stratEval.triggered,
+        signalTriggered: !blacklisted && !activeLock && !corr.blocked && stratEval.triggered,
         locked: activeLock !== null,
         lockReason: activeLock?.reason ?? null,
         blacklisted,
         retained,
+        regime,
+        volumeZScore: volZ.zScore,
+        portfolioCorrelation: corr.maxCorrelation,
+        correlatedWith: corr.correlatedWith,
+        correlationBlocked: corr.blocked,
       };
     });
 
     const activeBook = this.books.get(this.selectedSymbol) ?? this.books.values().next().value!;
-    const candlesBySymbol: Record<string, CandlePoint[]> = {};
-    for (const sym of universeSymbols) {
-      candlesBySymbol[sym] = this.candles.get(sym) ?? [];
-    }
 
     const tradeHistory = this.db.listTrades(40);
     const analytics = computePerformanceAnalytics(this.db.listTrades(200), this.initialBalanceUsdt);
@@ -2108,6 +2276,7 @@ export class TradingEngine {
       config: this.config,
       protections: this.protections.getSnapshot(now, ddPct),
       hardening: this.getHardeningSnapshot(),
+      balanceCache: this.balanceCache.getSnapshot(now),
       analytics,
       lastReconciliation: this.lastReconciliation,
       tickers,
@@ -2121,5 +2290,163 @@ export class TradingEngine {
       telegram: this.telegram.getStatus(),
       serverTime: now,
     };
+  }
+
+  /**
+   * 4-stage read-only Go-Live credential & clock-offset probe (never places any order).
+   */
+  public async runSignedCredentialProbe(): Promise<SignedProbeReport> {
+    const mode = this.config.executionMode;
+    const hasCreds = this.binance.hasCredentials();
+    const steps: SignedProbeStep[] = [];
+
+    // 1. Credential presence
+    steps.push({
+      id: 'credentials',
+      label: 'Kredensial Binance API (Env / Vault)',
+      status: hasCreds ? 'PASS' : mode === 'PAPER' ? 'WARN' : 'FAIL',
+      detail: hasCreds
+        ? `BINANCE_API_KEY & BINANCE_API_SECRET terdeteksi (${this.binance.isTestnet() ? 'Testnet' : 'Mainnet'}).`
+        : mode === 'PAPER'
+          ? 'Kredensial belum disetel (wajar untuk mode PAPER sandbox).'
+          : 'BINANCE_API_KEY / BINANCE_API_SECRET kosong pada mode non-PAPER.',
+    });
+
+    // 2. Offline HMAC-SHA256 self-test
+    const secretForTest = hasCreds ? this.binance.getApiSecretForProbe() : 'offline-paper-probe-secret';
+    const hmacCheck = runHmacSelfTest(secretForTest);
+    steps.push({
+      id: 'hmac_selftest',
+      label: 'Self-Test Tanda Tangan HMAC-SHA256',
+      status: hmacCheck.ok ? 'PASS' : 'FAIL',
+      detail: hasCreds
+        ? hmacCheck.detail
+        : `${hmacCheck.detail} (kunci uji offline — kredensial asli belum disetel).`,
+    });
+
+    // 3. Server clock offset (-1021 recvWindow guard)
+    const clockRes = await this.binance.measureServerClockOffset(mode);
+    if (clockRes.ok && clockRes.offsetMs !== null) {
+      const clockStep = evaluateClockOffset(clockRes.offsetMs, 1000);
+      clockStep.detail = `${clockStep.detail} (RTT ${clockRes.rttMs} ms · ${clockRes.host})`;
+      steps.push(clockStep);
+    } else {
+      steps.push({
+        id: 'clock_offset',
+        label: 'Sinkronisasi Jam Server (-1021 Guard)',
+        status: mode === 'PAPER' ? 'WARN' : 'FAIL',
+        detail: `Endpoint /api/v3/time tidak terjangkau (${clockRes.error ?? 'timeout'}).`,
+      });
+    }
+
+    // 4. Signed read-only /api/v3/account probe (only when credentials exist and not PAPER)
+    if (mode === 'PAPER' || !hasCreds) {
+      steps.push({
+        id: 'account_read',
+        label: 'Signed Read-Only /api/v3/account',
+        status: 'SKIP',
+        detail: 'Dilewati karena berjalan dalam mode PAPER atau kredensial Binance belum dikonfigurasi.',
+      });
+    } else {
+      const acctRes = await this.binance.probeSignedAccountRead();
+      if (acctRes.ok && typeof acctRes.usdtFree === 'number') {
+        this.balanceCache.updateFromRest([{ asset: 'USDT', free: acctRes.usdtFree }]);
+      }
+      steps.push({
+        id: 'account_read',
+        label: 'Signed Read-Only /api/v3/account',
+        status: acctRes.ok ? 'PASS' : 'FAIL',
+        detail: acctRes.ok
+          ? `Akses akun lulus (canTrade=${acctRes.canTrade ? 'YA' : 'TIDAK'}, USDT free=${(acctRes.usdtFree ?? 0).toFixed(2)}).`
+          : `Gagal membaca akun ter-sign: ${acctRes.error ?? 'unknown error'}.`,
+      });
+    }
+
+    return buildSignedProbeReport({
+      mode,
+      steps,
+      clockOffsetMs: clockRes.ok ? clockRes.offsetMs : null,
+    });
+  }
+
+  /**
+   * Exercises Spot order builders, Binance filter quantization, and semantic clientOrderId
+   * with a stubbed transport (0 orders transmitted).
+   */
+  public runOrderDryRun(input?: {
+    symbol?: string;
+    quoteOrderUsdt?: number;
+    takeProfitPct?: number;
+    referencePrice?: number;
+  }): OrderDryRunReport {
+    const sym = (input?.symbol?.trim().toUpperCase() || this.selectedSymbol || 'BTCUSDT');
+    const effCfg = resolveEffectiveSymbolConfig(this.config, sym);
+    const filter = this.binance.getSymbolFilter(sym);
+    const book = this.books.get(sym);
+    const livePrice = book?.getSnapshot(1).midPrice ?? INITIAL_BASE_PRICES[sym] ?? 100;
+    const refPrice =
+      typeof input?.referencePrice === 'number' && Number.isFinite(input.referencePrice) && input.referencePrice > 0
+        ? input.referencePrice
+        : livePrice;
+    const quoteOrderUsdt =
+      typeof input?.quoteOrderUsdt === 'number' && Number.isFinite(input.quoteOrderUsdt) && input.quoteOrderUsdt > 0
+        ? input.quoteOrderUsdt
+        : effCfg.quoteOrderUsdt;
+    const takeProfitPct =
+      typeof input?.takeProfitPct === 'number' && Number.isFinite(input.takeProfitPct) && input.takeProfitPct > 0
+        ? input.takeProfitPct
+        : effCfg.takeProfitPct;
+
+    return runOrderDryRunProbe({
+      symbol: sym,
+      referencePrice: refPrice,
+      quoteOrderUsdt,
+      takeProfitPct,
+      filter: {
+        tickSize: filter.tickSize,
+        stepSize: filter.stepSize,
+        minNotional: filter.minNotional,
+      },
+      apiSecret: this.binance.hasCredentials() ? this.binance.getApiSecretForProbe() : undefined,
+    });
+  }
+
+  /**
+   * Compares live `.env` and `binance_custom_bot/config/creds.yaml` against their `.example`
+   * templates with automatic redaction of secrets.
+   */
+  public runConfigDriftAudit(): ConfigDriftReport {
+    const root = process.cwd();
+    const envLivePath = path.join(root, '.env');
+    const envExPath = path.join(root, '.env.example');
+    const credsLivePath = path.join(root, 'binance_custom_bot', 'config', 'creds.yaml');
+    const credsExPath = path.join(root, 'binance_custom_bot', 'config', 'creds.yaml.example');
+
+    const envLiveExists = fs.existsSync(envLivePath);
+    const envExExists = fs.existsSync(envExPath);
+    const credsLiveExists = fs.existsSync(credsLivePath);
+    const credsExExists = fs.existsSync(credsExPath);
+
+    const envReport = compareConfigKeyMaps({
+      name: 'Node.js Web Console (.env)',
+      livePath: '.env',
+      examplePath: '.env.example',
+      liveExists: envLiveExists,
+      exampleExists: envExExists,
+      liveMap: envLiveExists ? parseEnvText(fs.readFileSync(envLivePath, 'utf8')) : {},
+      exampleMap: envExExists ? parseEnvText(fs.readFileSync(envExPath, 'utf8')) : {},
+    });
+
+    const credsReport = compareConfigKeyMaps({
+      name: 'Python Bare-Metal (creds.yaml)',
+      livePath: 'binance_custom_bot/config/creds.yaml',
+      examplePath: 'binance_custom_bot/config/creds.yaml.example',
+      liveExists: credsLiveExists,
+      exampleExists: credsExExists,
+      liveMap: credsLiveExists ? parseSimpleYamlKeys(fs.readFileSync(credsLivePath, 'utf8')) : {},
+      exampleMap: credsExExists ? parseSimpleYamlKeys(fs.readFileSync(credsExPath, 'utf8')) : {},
+    });
+
+    return buildConfigDriftReport([envReport, credsReport]);
   }
 }

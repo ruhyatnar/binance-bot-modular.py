@@ -9,6 +9,7 @@ import type {
 import { computeIndicators, evaluateStrategySignal } from './tradingLogic';
 import { DEFAULT_PROTECTIONS_CONFIG, ProtectionManager } from './protections';
 import { computePerformanceAnalytics } from './analytics';
+import { evaluatePositionExitPolicy, type TradePolicyConfig } from './tradePolicy';
 
 /**
  * Deterministic historical kline backtest engine supporting:
@@ -37,12 +38,23 @@ export function runBacktest(
     enabled: request.enableProtections,
   });
 
+  const policy: TradePolicyConfig = {
+    takeProfitPct: request.takeProfitPct,
+    trailingStopPct: request.trailingStopPct,
+    breakevenLockEnabled: Boolean(request.breakevenLockEnabled),
+    breakevenTriggerPct: request.breakevenTriggerPct ?? 1.2,
+    breakevenOffsetPct: request.breakevenOffsetPct ?? 0.25,
+    maxHoldMinutes: request.maxHoldMinutes ?? 0,
+  };
+
   let openPos: {
     entryTime: number;
+    entryBarIndex: number;
     entryPrice: number;
     quantity: number;
     entryFee: number;
     highestPrice: number;
+    breakevenLocked: boolean;
     takeProfitPrice: number;
     entryReason: string;
   } | null = null;
@@ -58,21 +70,37 @@ export function runBacktest(
     const bar = ordered[i];
     const barMs = bar.time * 1000;
 
-    // 1. Evaluate active position exit (intrabar high/low check)
+    // 1. Evaluate active position exit using canonical TradePolicy (anti-drift live <-> backtest)
     if (openPos) {
-      openPos.highestPrice = Math.max(openPos.highestPrice, bar.high);
-      const trailingStopPrice = openPos.highestPrice * (1 - request.trailingStopPct / 100);
+      const policyEval = evaluatePositionExitPolicy({
+        side: 'LONG',
+        entryPrice: openPos.entryPrice,
+        entryTimeMs: openPos.entryTime,
+        barTimeMs: barMs,
+        barOpen: bar.open,
+        barHigh: bar.high,
+        barLow: bar.low,
+        barClose: bar.close,
+        highestPrice: openPos.highestPrice,
+        breakevenLocked: openPos.breakevenLocked,
+        takeProfitPrice: openPos.takeProfitPrice,
+        policy,
+        isEntryBar: i === openPos.entryBarIndex,
+        checkSingleTp: true,
+      });
 
-      let exitReason: BacktestTrade['exitReason'] | null = null;
+      openPos.highestPrice = policyEval.newHighestPrice;
+      openPos.breakevenLocked = policyEval.breakevenLocked;
+
+      let exitReason: BacktestTrade['exitReason'] | null = policyEval.exitReason;
       let rawExitPrice = bar.close;
 
-      // Conservative ordering: check stop-loss before take-profit if both touched in same bar
-      if (bar.low <= trailingStopPrice) {
-        exitReason = 'TRAILING_STOP';
-        rawExitPrice = Math.min(bar.open, trailingStopPrice) * (1 - slippageFrac);
-      } else if (bar.high >= openPos.takeProfitPrice) {
-        exitReason = 'TAKE_PROFIT';
-        rawExitPrice = openPos.takeProfitPrice * (1 - slippageFrac * 0.25);
+      if (exitReason === 'TRAILING_STOP' || exitReason === 'BREAKEVEN_STOP') {
+        rawExitPrice = (policyEval.triggerPrice ?? policyEval.effectiveStopPrice) * (1 - slippageFrac);
+      } else if (exitReason === 'TAKE_PROFIT') {
+        rawExitPrice = (policyEval.triggerPrice ?? openPos.takeProfitPrice) * (1 - slippageFrac * 0.25);
+      } else if (exitReason === 'TIME_STOP') {
+        rawExitPrice = (policyEval.triggerPrice ?? bar.close) * (1 - slippageFrac);
       } else if (i === ordered.length - 1) {
         exitReason = 'END_OF_DATA';
         rawExitPrice = bar.close * (1 - slippageFrac);
@@ -130,7 +158,10 @@ export function runBacktest(
         const newLocks = protections.recordClosedTrade({
           symbol,
           pnlUsdt,
-          isStopLoss: exitReason === 'TRAILING_STOP',
+          isStopLoss:
+            exitReason === 'TRAILING_STOP' ||
+            (exitReason === 'BREAKEVEN_STOP' && pnlUsdt < 0) ||
+            (exitReason === 'TIME_STOP' && pnlUsdt < 0),
           dailyDrawdownPct: ddPct,
           candleIntervalSecs: intervalSecs,
           nowMs: barMs,
@@ -177,10 +208,12 @@ export function runBacktest(
         cashUsdt -= orderQuote;
         openPos = {
           entryTime: barMs,
+          entryBarIndex: i,
           entryPrice: fillPrice,
           quantity,
           entryFee,
           highestPrice: fillPrice,
+          breakevenLocked: false,
           takeProfitPrice: fillPrice * (1 + request.takeProfitPct / 100),
           entryReason: evalRes.reason,
         };

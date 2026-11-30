@@ -43,6 +43,18 @@ export interface DepthSnapshot {
 
 export type StrategyPreset = 'VOLATILITY_BREAKOUT' | 'EMA_MACD_TREND' | 'BB_MEAN_REVERSION';
 export type PositionSizingMode = 'FIXED_QUOTE' | 'ATR_RISK_SCALED';
+export type MarketRegime = 'TRENDING_UP' | 'TRENDING_DOWN' | 'HIGH_VOLATILITY' | 'RANGING';
+
+export interface BalanceCacheSnapshot {
+  source: 'WS_STREAM' | 'REST_SYNC' | 'PAPER_SIM' | 'UNINITIALIZED';
+  usdtFree: number;
+  usdtLocked: number;
+  lastUpdatedAt: number | null;
+  ageMs: number | null;
+  stale: boolean;
+  wsHits: number;
+  restFallbacks: number;
+}
 
 export interface IndicatorSnapshot {
   rsi14: number;
@@ -73,6 +85,11 @@ export interface SymbolTicker {
   lockReason: string | null;
   blacklisted: boolean;
   retained: boolean;
+  regime?: MarketRegime;
+  volumeZScore?: number;
+  portfolioCorrelation?: number;
+  correlatedWith?: string | null;
+  correlationBlocked?: boolean;
 }
 
 export interface TrackedOrder {
@@ -100,6 +117,7 @@ export interface ActivePosition {
   quoteSpent: number;
   highestPrice: number;
   trailingStopPrice: number;
+  breakevenLocked?: boolean;
   takeProfitPrice: number;
   takeProfitOrderId: number | null;
   executedGridSteps?: number[];
@@ -151,6 +169,9 @@ export interface TradeAuditRecord {
   status: string;
   transport: string;
   timestamp: number;
+  tradeGroupId?: string | null;
+  exitReason?: string | null;
+  isPartial?: boolean;
 }
 
 export interface ProtectionsConfig {
@@ -220,8 +241,10 @@ export interface SymbolPerformanceBreakdown {
 export interface PerformanceSummary {
   totalTrades: number;
   closedTrades: number;
+  rawExitLegs?: number;
   wins: number;
   losses: number;
+  breakeven?: number;
   winRatePct: number;
   grossProfitUsdt: number;
   grossLossUsdt: number;
@@ -256,6 +279,10 @@ export interface BacktestRequest {
   feeRatePct: number;
   slippageBps: number;
   enableProtections: boolean;
+  breakevenLockEnabled?: boolean;
+  breakevenTriggerPct?: number;
+  breakevenOffsetPct?: number;
+  maxHoldMinutes?: number;
 }
 
 export interface BacktestTrade {
@@ -269,7 +296,7 @@ export interface BacktestTrade {
   feeUsdt: number;
   pnlUsdt: number;
   pnlPct: number;
-  exitReason: 'TAKE_PROFIT' | 'TRAILING_STOP' | 'END_OF_DATA';
+  exitReason: 'TAKE_PROFIT' | 'TRAILING_STOP' | 'BREAKEVEN_STOP' | 'TIME_STOP' | 'END_OF_DATA';
   entryReason: string;
 }
 
@@ -391,6 +418,11 @@ export interface BotConfig {
   quoteOrderUsdt: number;
   takeProfitPct: number;
   trailingStopPct: number;
+  breakevenLockEnabled: boolean;
+  breakevenTriggerPct: number;
+  breakevenOffsetPct: number;
+  maxHoldMinutes: number;
+  maxPortfolioCorrelation: number;
   orphanTimeoutSec: number;
   maxConcurrentPositions: number;
   maxDailyLossUsdt: number;
@@ -452,6 +484,7 @@ export interface SystemSnapshot {
   config: BotConfig;
   protections: ProtectionsSnapshot;
   hardening: ExchangeHardeningSnapshot;
+  balanceCache?: BalanceCacheSnapshot;
   analytics: PerformanceSummary;
   lastReconciliation: ReconciliationReport | null;
   tickers: SymbolTicker[];
@@ -500,4 +533,64 @@ export interface ProductionReadinessReport {
   checks: ReadinessCheckItem[];
   backups: BackupFileInfo[];
   checkedAt: number;
+}
+
+export interface SymbolFilterSpec {
+  tickSize: number;
+  stepSize: number;
+  minNotional: number;
+}
+
+export interface SignedProbeStep {
+  id: string;
+  label: string;
+  status: 'PASS' | 'WARN' | 'FAIL' | 'SKIP';
+  detail: string;
+}
+
+export interface SignedProbeReport {
+  mode: ExecutionMode;
+  verdict: 'READY' | 'PAPER_OFFLINE' | 'FAIL';
+  clockOffsetMs: number | null;
+  orderTransmitted: false;
+  steps: SignedProbeStep[];
+  checkedAt: number;
+}
+
+export interface OrderDryRunLegResult {
+  leg: 'MARKET_BUY_ENTRY' | 'LIMIT_SELL_TP' | 'MARKET_SELL_EXIT' | 'ORDER_CANCEL';
+  transport: string;
+  ok: boolean;
+  signed: boolean;
+  transmitted: false;
+  clientOrderId: string;
+  params: Record<string, string | number>;
+  detail: string;
+}
+
+export interface OrderDryRunReport {
+  symbol: string;
+  referencePrice: number;
+  filter: SymbolFilterSpec;
+  allValid: boolean;
+  orderTransmitted: false;
+  legs: OrderDryRunLegResult[];
+  checkedAt: number;
+}
+
+export interface ConfigDriftFileReport {
+  name: string;
+  livePath: string;
+  examplePath: string;
+  status: 'IN_SYNC' | 'DRIFT' | 'NO_LIVE_FILE' | 'MISSING_EXAMPLE';
+  missingInExample: string[];
+  missingInLive: string[];
+  valueDiffs: Array<{ key: string; liveValue: string; exampleValue: string }>;
+  summary: string;
+}
+
+export interface ConfigDriftReport {
+  status: 'IN_SYNC' | 'DRIFT';
+  checkedAt: number;
+  files: ConfigDriftFileReport[];
 }

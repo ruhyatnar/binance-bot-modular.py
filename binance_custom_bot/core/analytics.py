@@ -3,6 +3,7 @@ import io
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List
+from core.trade_stats import aggregate_trade_legs
 
 
 def _to_ms(ts_raw: Any) -> int:
@@ -13,16 +14,18 @@ def _to_ms(ts_raw: Any) -> int:
 def compute_performance_analytics(
     trades: List[Dict[str, Any]], initial_balance_usdt: float = 10000.0
 ) -> Dict[str, Any]:
-    """Compute win rate, profit factor, expectancy, drawdown, equity curve, and per-symbol breakdown."""
+    """Compute win rate, profit factor, expectancy, drawdown, equity curve, and per-symbol breakdown.
+
+    Uses `core.trade_stats.aggregate_trade_legs` so Multi-Step Grid TP partial exits + final exit
+    are rolled up into ONE logical closed trade.
+    """
     ordered = sorted(trades, key=lambda t: float(t.get("timestamp", 0.0)))
-    closed = [
-        t
-        for t in ordered
-        if str(t.get("side", "")).upper() == "SELL" and t.get("pnl_usdt") is not None
-    ]
+    stats = aggregate_trade_legs(ordered)
+    closed = stats["trades"]
 
     wins = 0
     losses = 0
+    breakeven = 0
     gross_profit = 0.0
     gross_loss = 0.0
     net_pnl = 0.0
@@ -66,13 +69,13 @@ def compute_performance_analytics(
         if dd_pct > max_dd_pct:
             max_dd_pct = dd_pct
 
-        if pnl >= 0:
+        if pnl > 1e-8:
             wins += 1
             gross_profit += pnl
             streak = 0
             if wins == 1 or pnl > best_trade:
                 best_trade = pnl
-        else:
+        elif pnl < -1e-8:
             losses += 1
             gross_loss += abs(pnl)
             streak += 1
@@ -80,11 +83,14 @@ def compute_performance_analytics(
                 max_streak = streak
             if losses == 1 or pnl < worst_trade:
                 worst_trade = pnl
+        else:
+            breakeven += 1
+            streak = 0
 
         sym = str(t.get("symbol", "")).upper()
         entry = sym_map.setdefault(sym, {"trades": 0, "wins": 0, "net_pnl_usdt": 0.0, "fees_usdt": 0.0})
         entry["trades"] += 1
-        if pnl >= 0:
+        if pnl > 1e-8:
             entry["wins"] += 1
         entry["net_pnl_usdt"] += pnl
 
@@ -117,8 +123,10 @@ def compute_performance_analytics(
     return {
         "total_trades": len(ordered),
         "closed_trades": closed_count,
+        "raw_exit_legs": stats["raw_exit_legs"],
         "wins": wins,
         "losses": losses,
+        "breakeven": breakeven,
         "win_rate_pct": round(win_rate, 1),
         "gross_profit_usdt": round(gross_profit, 4),
         "gross_loss_usdt": round(gross_loss, 4),

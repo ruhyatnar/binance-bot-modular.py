@@ -180,6 +180,90 @@ export class BinanceHybridClient {
     return this.testnet;
   }
 
+  public getApiSecretForProbe(): string {
+    return this.apiSecret;
+  }
+
+  /**
+   * Measures local vs Binance server clock skew via public GET /api/v3/time (no credentials needed).
+   */
+  public async measureServerClockOffset(
+    mode: ExecutionMode
+  ): Promise<{ ok: boolean; offsetMs: number | null; rttMs: number; host: string; error?: string }> {
+    const useTestnet = mode === 'TESTNET' || (mode !== 'MAINNET' && this.testnet);
+    const host = useTestnet ? 'https://testnet.binance.vision' : 'https://api.binance.com';
+    const t0 = Date.now();
+    try {
+      const res = await fetch(`${host}/api/v3/time`, { signal: AbortSignal.timeout(5000) });
+      const t1 = Date.now();
+      this.recordPublicResponseWeight(res);
+      if (!res.ok) {
+        return {
+          ok: false,
+          offsetMs: null,
+          rttMs: t1 - t0,
+          host,
+          error: `HTTP ${res.status}`,
+        };
+      }
+      const data = (await res.json()) as { serverTime?: number };
+      const serverTime = Number(data?.serverTime);
+      if (!Number.isFinite(serverTime) || serverTime <= 0) {
+        return {
+          ok: false,
+          offsetMs: null,
+          rttMs: t1 - t0,
+          host,
+          error: 'serverTime tidak valid',
+        };
+      }
+      const midLocal = Math.round((t0 + t1) / 2);
+      return {
+        ok: true,
+        offsetMs: midLocal - serverTime,
+        rttMs: t1 - t0,
+        host,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        offsetMs: null,
+        rttMs: Date.now() - t0,
+        host,
+        error: (err as Error).message,
+      };
+    }
+  }
+
+  /**
+   * Read-only signed GET /api/v3/account probe. Never places or cancels orders.
+   */
+  public async probeSignedAccountRead(): Promise<{
+    ok: boolean;
+    canTrade?: boolean;
+    usdtFree?: number;
+    error?: string;
+  }> {
+    if (!this.hasCredentials()) {
+      return { ok: false, error: 'Kredensial Binance belum dikonfigurasi.' };
+    }
+    try {
+      const account = (await this.sendRestRequest('GET', '/api/v3/account', {})) as {
+        canTrade?: boolean;
+        balances?: Array<{ asset?: string; free?: string }>;
+      };
+      const usdtRow = account.balances?.find((b) => b.asset === 'USDT');
+      const usdtFree = usdtRow ? Number.parseFloat(String(usdtRow.free ?? '0')) : 0;
+      return {
+        ok: true,
+        canTrade: Boolean(account.canTrade),
+        usdtFree: Number.isFinite(usdtFree) ? usdtFree : 0,
+      };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  }
+
   public isWsApiConnected(): boolean {
     return this.wsApiConnected;
   }

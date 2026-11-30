@@ -9,15 +9,24 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import type { ProductionReadinessReport, PythonBundleFileMeta } from '../types/trading';
+import { PreFlightProbesPanel } from './PreFlightProbesPanel';
 
 interface PythonBundleViewProps {
   authenticated: boolean;
+  symbols: string[];
+  selectedSymbol: string;
+  defaultQuoteUsdt: number;
+  defaultTakeProfitPct: number;
   onCreateBackup: () => Promise<ProductionReadinessReport | null>;
   onRequestUnlock: () => void;
 }
 
 export function PythonBundleView({
   authenticated,
+  symbols,
+  selectedSymbol,
+  defaultQuoteUsdt,
+  defaultTakeProfitPct,
   onCreateBackup,
   onRequestUnlock,
 }: PythonBundleViewProps) {
@@ -117,7 +126,7 @@ export function PythonBundleView({
             Paket Deploy Python Bare-Metal &amp; Docker v3 (Produksi VPS)
           </h2>
           <p className="text-xs text-[#8B949E] mt-1">
-            {files.length} berkas siap produksi · UNICORN WebSocket API (picows) · Systemd &amp; Docker Compose · Prometheus/Grafana · Nginx TLS · Backup SQLite WAL
+            {files.length} berkas siap produksi · UNICORN WebSocket API (picows) · Pre-Flight Probes &amp; Mode-Scoped Lock · Systemd/PM2 &amp; Docker Compose · Backup SQLite WAL
           </p>
         </div>
         <a
@@ -238,6 +247,14 @@ export function PythonBundleView({
           </div>
         </div>
       </section>
+
+      {/* Pre-Flight Go-Live Probes & Config Drift Audit */}
+      <PreFlightProbesPanel
+        symbols={symbols}
+        selectedSymbol={selectedSymbol}
+        defaultQuoteUsdt={defaultQuoteUsdt}
+        defaultTakeProfitPct={defaultTakeProfitPct}
+      />
 
       {/* File Explorer + Code Viewer */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

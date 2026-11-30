@@ -166,6 +166,10 @@ export function BacktestAnalyticsView({
           feeRatePct: config.feeRatePct,
           slippageBps,
           enableProtections,
+          breakevenLockEnabled: config.breakevenLockEnabled,
+          breakevenTriggerPct: config.breakevenTriggerPct,
+          breakevenOffsetPct: config.breakevenOffsetPct,
+          maxHoldMinutes: config.maxHoldMinutes,
         }),
       });
       const data = await res.json();
@@ -202,6 +206,10 @@ export function BacktestAnalyticsView({
           feeRatePct: config.feeRatePct,
           slippageBps,
           enableProtections,
+          breakevenLockEnabled: config.breakevenLockEnabled,
+          breakevenTriggerPct: config.breakevenTriggerPct,
+          breakevenOffsetPct: config.breakevenOffsetPct,
+          maxHoldMinutes: config.maxHoldMinutes,
         }),
       });
       const data = await res.json();
@@ -404,15 +412,24 @@ export function BacktestAnalyticsView({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={enableProtections}
-                onChange={(e) => setEnableProtections(e.target.checked)}
-                className="rounded border-[#232C3B] bg-[#0B0E14] accent-[#F0B90B]"
-              />
-              <span>Aktifkan Protection Guards dalam simulasi</span>
-            </label>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={enableProtections}
+                  onChange={(e) => setEnableProtections(e.target.checked)}
+                  className="rounded border-[#232C3B] bg-[#0B0E14] accent-[#F0B90B]"
+                />
+                <span>Aktifkan Protection Guards dalam simulasi</span>
+              </label>
+              <span className="text-[11px] font-mono-num text-[#64748B]">
+                TradePolicy sinkron live: BE Lock{' '}
+                {config.breakevenLockEnabled
+                  ? `+${config.breakevenTriggerPct}%→+${config.breakevenOffsetPct}%`
+                  : 'OFF'}{' '}
+                · Time-Stop {config.maxHoldMinutes > 0 ? `${config.maxHoldMinutes}m` : 'OFF'}
+              </span>
+            </div>
 
             <div className="flex flex-wrap items-center gap-2">
               {result && result.trades.length > 0 && (
@@ -663,7 +680,10 @@ export function BacktestAnalyticsView({
                   {analytics.winRatePct.toFixed(1)}%
                 </p>
                 <p className="text-[11px] font-mono-num text-[#64748B]">
-                  {analytics.wins}W / {analytics.losses}L
+                  {analytics.wins}W / {analytics.losses}L · {analytics.closedTrades} logis
+                  {typeof analytics.rawExitLegs === 'number' && analytics.rawExitLegs > analytics.closedTrades
+                    ? ` (${analytics.rawExitLegs} leg)`
+                    : ''}
                 </p>
               </div>
               <div className="bg-[#0B0E14] border border-[#1E2634] rounded p-3">

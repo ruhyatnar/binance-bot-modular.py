@@ -78,6 +78,15 @@ def validate_config(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
     if not isinstance(pairs, list) or len(pairs) == 0:
         issues.append({"field": "exchange.pairs", "message": "Minimal satu pasangan USDT harus dikonfigurasi."})
 
+    auth_mode = str(exch.get("ws_api_auth_mode", "HMAC")).upper()
+    if auth_mode not in ("HMAC", "ED25519"):
+        issues.append(
+            {
+                "field": "exchange.ws_api_auth_mode",
+                "message": "Mode autentikasi WS-API harus HMAC atau ED25519.",
+            }
+        )
+
     tp = _safe_float(strat.get("take_profit_pct"), 0.0)
     tsl = _safe_float(strat.get("trailing_stop_pct"), 0.0)
     quote_order = _safe_float(strat.get("quote_order_usdt"), 0.0)
@@ -125,6 +134,41 @@ def validate_config(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
     if orphan is None or orphan < 10:
         issues.append({"field": "strategy.orphan_timeout_seconds", "message": "Orphan timeout minimal 10 detik."})
 
+    be_cfg = strat.get("breakeven_lock")
+    if isinstance(be_cfg, dict):
+        be_trig = _safe_float(be_cfg.get("trigger_pct"), 1.2)
+        be_off = _safe_float(be_cfg.get("offset_pct"), 0.25)
+        if be_trig is None or be_trig < 0.2 or be_trig > 25.0:
+            issues.append(
+                {
+                    "field": "strategy.breakeven_lock.trigger_pct",
+                    "message": "Trigger Breakeven Lock harus antara 0.2% - 25%.",
+                }
+            )
+        if be_off is None or be_off < 0.0 or be_off > 10.0:
+            issues.append(
+                {
+                    "field": "strategy.breakeven_lock.offset_pct",
+                    "message": "Offset Breakeven Lock harus antara 0% - 10%.",
+                }
+            )
+        if be_trig is not None and be_off is not None and be_off >= be_trig:
+            issues.append(
+                {
+                    "field": "strategy.breakeven_lock.offset_pct",
+                    "message": "Offset Breakeven Lock harus lebih kecil dari Trigger Breakeven Lock.",
+                }
+            )
+
+    max_hold = _safe_int(strat.get("max_hold_minutes"), 0)
+    if max_hold is None or max_hold < 0 or max_hold > 10080:
+        issues.append(
+            {
+                "field": "strategy.max_hold_minutes",
+                "message": "Time-Stop Max Hold harus antara 0 - 10080 menit.",
+            }
+        )
+
     max_pos = _safe_int(risk.get("max_concurrent_positions"), 0)
     max_loss = _safe_float(risk.get("max_daily_loss_usdt"), 0.0)
     max_spread = _safe_float(risk.get("max_spread_bps"), 0.0)
@@ -153,6 +197,15 @@ def validate_config(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
             {
                 "field": "risk_guardrails.post_confirm_cooldown_seconds",
                 "message": "Jeda pasca-konfirmasi order harus antara 0 - 60 detik.",
+            }
+        )
+
+    max_corr = _safe_float(risk.get("max_portfolio_correlation"), 0.85)
+    if max_corr is None or max_corr < 0.2 or max_corr > 0.99:
+        issues.append(
+            {
+                "field": "risk_guardrails.max_portfolio_correlation",
+                "message": "Batas korelasi portofolio (Pearson r) harus antara 0.20 - 0.99.",
             }
         )
 

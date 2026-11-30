@@ -882,9 +882,16 @@ export function OrdersRiskView({
                     <td className="py-2.5 px-3 text-right text-[#CBD5E1]">{pos.entryPrice}</td>
                     <td className="py-2.5 px-3 text-right text-[#E6EDF3]">{pos.currentPrice}</td>
                     <td className="py-2.5 px-3 text-right text-xs">
-                      <span className="text-[#F87171]">{pos.trailingStopPrice}</span>
-                      <span className="text-[#64748B]"> / </span>
-                      <span className="text-[#4ADE80]">{pos.takeProfitPrice}</span>
+                      <div>
+                        <span className="text-[#F87171]">{pos.trailingStopPrice}</span>
+                        <span className="text-[#64748B]"> / </span>
+                        <span className="text-[#4ADE80]">{pos.takeProfitPrice}</span>
+                      </div>
+                      {pos.breakevenLocked && (
+                        <div className="text-[10px] font-sans font-medium text-[#4ADE80]">
+                          BE Lock Aktif
+                        </div>
+                      )}
                     </td>
                     <td
                       className={`py-2.5 px-3 text-right ${
@@ -1363,6 +1370,79 @@ export function OrdersRiskView({
             )}
           </label>
 
+          {/* Unified Exit Policy (Breakeven Lock + Time-Stop) & Portfolio Correlation Guard */}
+          <label className="block">
+            <span className="text-xs text-[#94A3B8]">Trigger Breakeven (%)</span>
+            <input
+              type="number"
+              min="0.2"
+              max="25"
+              step="0.1"
+              value={form.breakevenTriggerPct}
+              onChange={(e) => setForm({ ...form, breakevenTriggerPct: Number(e.target.value) })}
+              className="mt-1 w-full px-3 py-2 text-sm font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+            />
+            {issueFor('breakevenTriggerPct') && (
+              <span className="block text-[11px] text-[#FCA5A5] mt-1">
+                {issueFor('breakevenTriggerPct')}
+              </span>
+            )}
+          </label>
+
+          <label className="block">
+            <span className="text-xs text-[#94A3B8]">Offset Breakeven (%)</span>
+            <input
+              type="number"
+              min="0"
+              max="10"
+              step="0.05"
+              value={form.breakevenOffsetPct}
+              onChange={(e) => setForm({ ...form, breakevenOffsetPct: Number(e.target.value) })}
+              className="mt-1 w-full px-3 py-2 text-sm font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+            />
+            {issueFor('breakevenOffsetPct') && (
+              <span className="block text-[11px] text-[#FCA5A5] mt-1">
+                {issueFor('breakevenOffsetPct')}
+              </span>
+            )}
+          </label>
+
+          <label className="block">
+            <span className="text-xs text-[#94A3B8]">Time-Stop Max Hold (menit, 0=Off)</span>
+            <input
+              type="number"
+              min="0"
+              max="10080"
+              step="15"
+              value={form.maxHoldMinutes}
+              onChange={(e) => setForm({ ...form, maxHoldMinutes: Number(e.target.value) })}
+              className="mt-1 w-full px-3 py-2 text-sm font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+            />
+            {issueFor('maxHoldMinutes') && (
+              <span className="block text-[11px] text-[#FCA5A5] mt-1">
+                {issueFor('maxHoldMinutes')}
+              </span>
+            )}
+          </label>
+
+          <label className="block">
+            <span className="text-xs text-[#94A3B8]">Batas Korelasi Portofolio (r)</span>
+            <input
+              type="number"
+              min="0.2"
+              max="0.99"
+              step="0.05"
+              value={form.maxPortfolioCorrelation}
+              onChange={(e) => setForm({ ...form, maxPortfolioCorrelation: Number(e.target.value) })}
+              className="mt-1 w-full px-3 py-2 text-sm font-mono-num bg-[#0B0E14] border border-[#232C3B] rounded text-[#E6EDF3] focus:outline-none focus:border-[#F0B90B]"
+            />
+            {issueFor('maxPortfolioCorrelation') && (
+              <span className="block text-[11px] text-[#FCA5A5] mt-1">
+                {issueFor('maxPortfolioCorrelation')}
+              </span>
+            )}
+          </label>
+
           {/* Grid Sell Steps editor when Multi-Step Grid TP is active */}
           {form.gridTakeProfitEnabled && (
             <div className="sm:col-span-2 lg:col-span-4 p-3.5 rounded border border-[#1E2634] bg-[#0B0E14] space-y-2.5">
@@ -1449,6 +1529,15 @@ export function OrdersRiskView({
                   className="accent-[#F0B90B]"
                 />
                 <span>Multi-Step Grid TP</span>
+              </label>
+              <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.breakevenLockEnabled}
+                  onChange={(e) => setForm({ ...form, breakevenLockEnabled: e.target.checked })}
+                  className="accent-[#F0B90B]"
+                />
+                <span>Breakeven Stop-Loss Lock</span>
               </label>
               <p
                 role="status"

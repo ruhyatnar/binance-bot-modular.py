@@ -599,7 +599,8 @@ export default function App() {
                     USDT
                   </p>
                   <p className="text-xs text-[#64748B] font-mono-num mt-1">
-                    Alokasi/order: {snapshot.config.quoteOrderUsdt} USDT
+                    Alokasi/order: {snapshot.config.quoteOrderUsdt} USDT · Cache:{' '}
+                    {snapshot.balanceCache?.source ?? 'PAPER_SIM'}
                   </p>
                 </div>
 
@@ -750,6 +751,7 @@ export default function App() {
                     selectedSymbol={snapshot.selectedSymbol}
                     strategyPreset={snapshot.config.strategyPreset}
                     gainThresholdPct={snapshot.config.gainThresholdPct}
+                    maxPortfolioCorrelation={snapshot.config.maxPortfolioCorrelation}
                     authenticated={authenticated}
                     onSelectSymbol={(sym) => void handleSelectSymbol(sym)}
                     onSimulateSignal={(sym) => void handleSimulateSignal(sym)}
@@ -844,6 +846,10 @@ export default function App() {
           ) : (
             <PythonBundleView
               authenticated={authenticated}
+              symbols={snapshot.config.symbols}
+              selectedSymbol={snapshot.selectedSymbol}
+              defaultQuoteUsdt={snapshot.config.quoteOrderUsdt}
+              defaultTakeProfitPct={snapshot.config.takeProfitPct}
               onCreateBackup={handleCreateBackup}
               onRequestUnlock={() => setAuthModalOpen(true)}
             />
