@@ -26,6 +26,7 @@ Repositori ini berisi ekosistem lengkap **Algorithmic Trading Bot untuk Binance 
 - [8. Pengujian (Unit Test & Live Testnet)](#8-pengujian-unit-test--live-testnet)
 - [9. Troubleshooting Komprehensif](#9-troubleshooting-komprehensif)
 - [10. Catatan Keamanan & Risiko](#10-catatan-keamanan--risiko)
+- [11. Dokumentasi Progres & Draft Lanjutan Roadmap (Tahap 1–6)](docs/ROADMAP_HANDOFF.md)
 
 ---
 
