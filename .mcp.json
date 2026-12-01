@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "agent-room": {
+      "command": "npx",
+      "args": ["-y", "agent-room-mcp@latest"],
+      "description": "Cross-vendor multi-agent real-time room over MCP (Claude Code, Antigravity, Cursor, Codex)"
+    },
+    "agent-hub": {
+      "command": "node",
+      "args": ["./scripts/agent-hub-mcp.js"],
+      "description": "Local-first multi-agent dispatcher between local coding agents"
+    }
+  }
+}

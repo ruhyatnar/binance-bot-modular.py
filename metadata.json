@@ -1,6 +1,0 @@
-{
-  "name": "Binance Modular Trading Console",
-  "description": "Full-stack algorithmic Binance spot trading console with fast-path WebSocket execution, local depth cache, volatility screener, Telegram RPC, and bare-metal Python systemd bundle.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
